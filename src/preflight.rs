@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -110,8 +110,16 @@ fn ensure_sudo_cached(cached_pw: &mut Option<String>) -> Result<bool, String> {
     if cached_pw.is_none() {
         eprint!("[sudo] password: ");
         let _ = io::stderr().flush();
-        let raw = rpassword::read_password()
-            .map_err(|e| format!("Failed to read sudo password: {e}"))?;
+        let raw = if io::stdin().is_terminal() {
+            rpassword::read_password()
+                .map_err(|e| format!("Failed to read sudo password: {e}"))?
+        } else {
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed to read sudo password: {e}"))?;
+            line
+        };
         let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
         if trimmed.is_empty() {
             return Err("sudo password required".to_string());
