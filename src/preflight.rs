@@ -279,8 +279,8 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
                     tailscale_disabled_by_us = true;
                     log_verbose(cfg.verbose, "tailscale disabled");
                 }
-                Ok(c) => log_verbose(cfg.verbose, &format!("tailscale down exited {c}")),
-                Err(e) => log_verbose(cfg.verbose, &format!("tailscale kept up: {e}")),
+                Ok(c) => eprintln!("warning: tailscale down exited with code {c}; continuing with Tailscale up"),
+                Err(e) => eprintln!("warning: failed to disable tailscale ({e}); continuing with Tailscale up"),
             }
         }
     }
