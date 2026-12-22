@@ -124,6 +124,42 @@ fn ensure_sudo_cached(cached_pw: &mut Option<String>) -> Result<bool, String> {
     Ok(false)
 }
 
+pub fn run_sudo_quiet(args: &[&str], cached_pw: &mut Option<String>) -> Result<i32, String> {
+    if ensure_sudo_cached(cached_pw)? {
+        let st = Command::new("sudo")
+            .arg("-n")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed to run sudo: {e}"))?;
+        return Ok(st.code().unwrap_or(-1));
+    }
+
+    let pw = cached_pw
+        .as_deref()
+        .ok_or_else(|| "sudo password missing".to_string())?;
+    let mut child = Command::new("sudo")
+        .args(["-S", "-p", ""])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn sudo: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{pw}\n").as_bytes());
+        let _ = stdin.flush();
+    }
+
+    let st = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for sudo: {e}"))?;
+    Ok(st.code().unwrap_or(-1))
+}
+
 pub fn run_sudo(args: &[&str], cached_pw: &mut Option<String>) -> Result<i32, String> {
     if ensure_sudo_cached(cached_pw)? {
         let st = Command::new("sudo")
@@ -317,13 +353,13 @@ fn run_iptables(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
 }
 
 pub fn remove_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
-    let _ = run_iptables(&["-t", "nat", "-D", "OUTPUT", "-j", "GHOSTMODE_NAT"], pw);
-    let _ = run_iptables(&["-t", "nat", "-F", "GHOSTMODE_NAT"], pw);
-    let _ = run_iptables(&["-t", "nat", "-X", "GHOSTMODE_NAT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-t", "nat", "-D", "OUTPUT", "-j", "GHOSTMODE_NAT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-t", "nat", "-F", "GHOSTMODE_NAT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-t", "nat", "-X", "GHOSTMODE_NAT"], pw);
 
-    let _ = run_iptables(&["-D", "OUTPUT", "-j", "GHOSTMODE_OUT"], pw);
-    let _ = run_iptables(&["-F", "GHOSTMODE_OUT"], pw);
-    let _ = run_iptables(&["-X", "GHOSTMODE_OUT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-D", "OUTPUT", "-j", "GHOSTMODE_OUT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-F", "GHOSTMODE_OUT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-X", "GHOSTMODE_OUT"], pw);
 
     log_verbose(verbose, "removed transparent Tor iptables rules");
     Ok(())
