@@ -110,11 +110,9 @@ fn ensure_sudo_cached(cached_pw: &mut Option<String>) -> Result<bool, String> {
     if cached_pw.is_none() {
         eprint!("[sudo] password: ");
         let _ = io::stderr().flush();
-        let mut line = String::new();
-        io::stdin()
-            .read_line(&mut line)
+        let raw = rpassword::read_password()
             .map_err(|e| format!("Failed to read sudo password: {e}"))?;
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
         if trimmed.is_empty() {
             return Err("sudo password required".to_string());
         }
@@ -532,6 +530,33 @@ pub fn run_stop(cfg: &StopConfig) -> Result<(), String> {
     }
 
     println!("stopped");
+    Ok(())
+}
+
+pub fn run_status() -> Result<(), String> {
+    let ts_state = if check_tailscale_is_up() { "up" } else { "stopped" };
+    match load_state() {
+        Some(st) if st.active => {
+            println!("status: active");
+            println!("session: {}", st.session);
+            println!("transparent_tor: {}", st.transparent_tor);
+            println!(
+                "tor_exit_ip: {}",
+                st.tor_exit_ip.as_deref().unwrap_or("unknown")
+            );
+            println!(
+                "lan_isolated: {}",
+                st.lan_isolated
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            );
+            println!("tailscale: {ts_state}");
+        }
+        _ => {
+            println!("status: inactive");
+            println!("tailscale: {ts_state}");
+        }
+    }
     Ok(())
 }
 

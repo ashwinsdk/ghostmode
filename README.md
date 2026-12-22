@@ -22,6 +22,12 @@ Stop `ghostmode` (restores Tailscale if `ghostmode` disabled it, closes the mana
 ghostmode stop
 ```
 
+Check current `ghostmode` status:
+
+```bash
+ghostmode status
+```
+
 Run system initialization explicitly:
 
 ```bash

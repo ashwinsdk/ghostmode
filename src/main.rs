@@ -6,7 +6,7 @@ use std::process;
 use clap::{Parser, Subcommand};
 
 use init::InitConfig;
-use preflight::{run_start, run_stop, StartConfig, StopConfig};
+use preflight::{run_start, run_status, run_stop, StartConfig, StopConfig};
 
 #[derive(Parser)]
 #[command(name = "ghostmode", version, about = "Lightweight Tor-routed session preflight and teardown CLI")]
@@ -59,6 +59,8 @@ enum Commands {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Show current ghostmode status
+    Status,
     /// Run idempotent first-time system initialization explicitly
     Init {
         /// Router gateway IP allowed by ufw
@@ -85,6 +87,7 @@ fn main() {
                 verbose: verbose || cli.verbose,
             })
         }
+        Some(Commands::Status) => run_status(),
         Some(Commands::Init {
             gateway,
             lan_cidr,
