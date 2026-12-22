@@ -30,11 +30,11 @@ struct Cli {
     #[arg(long, default_value = "192.168.1.0/24")]
     lan_cidr: String,
 
-    /// Automatically disable Tailscale without prompting if active
-    #[arg(long)]
+    /// Disable Tailscale without prompting if active (default behavior)
+    #[arg(long, hide = true)]
     yes: bool,
 
-    /// Keep Tailscale active without prompting
+    /// Keep Tailscale active without disabling it
     #[arg(long, conflicts_with = "yes")]
     keep_tailscale: bool,
 
@@ -108,7 +108,6 @@ fn main() {
                 gateway: cli.gateway,
                 lan_cidr: cli.lan_cidr,
             },
-            yes: cli.yes,
             keep_tailscale: cli.keep_tailscale,
             skip_init: cli.skip_init,
             verbose: cli.verbose,

@@ -40,8 +40,7 @@ ghostmode init
 - `--lan-host <ip>`: LAN host to probe for isolation (default: `192.168.1.113`)
 - `--gateway <ip>`: Router gateway IP allowed by `ufw` (default: `192.168.1.1`)
 - `--lan-cidr <cidr>`: LAN subnet blocked by `ufw` (default: `192.168.1.0/24`)
-- `--yes`: Disable Tailscale without prompting if active
-- `--keep-tailscale`: Keep Tailscale active without prompting
+- `--keep-tailscale`: Keep Tailscale active (by default `ghostmode` disables Tailscale non-interactively if active)
 - `--skip-init`: Skip automatic first-time system initialization
 - `--verbose`: Print diagnostic steps to stderr
 - `stop --clean-logs`: Also clear `~/.bash_history` and vacuum systemd journal logs

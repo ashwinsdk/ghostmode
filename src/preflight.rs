@@ -31,7 +31,6 @@ pub struct StartConfig {
     pub session: String,
     pub lan_host: String,
     pub init: InitConfig,
-    pub yes: bool,
     pub keep_tailscale: bool,
     pub skip_init: bool,
     pub verbose: bool,
@@ -245,16 +244,6 @@ pub fn run_sudo_with_stdin(
     }
 }
 
-fn prompt_yes_no(question: &str) -> bool {
-    eprint!("{question} [y/N]: ");
-    let _ = io::stderr().flush();
-    let mut ans = String::new();
-    if io::stdin().read_line(&mut ans).is_err() {
-        return false;
-    }
-    matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
 fn ensure_tmux_session(session: &str, verbose: bool) -> Result<(), String> {
     let has = Command::new("tmux")
         .args(["has-session", "-t", session])
@@ -403,24 +392,14 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
     ensure_tmux_session(&cfg.session, cfg.verbose)?;
 
     let mut tailscale_disabled_by_us = false;
-    if check_tailscale_is_up() {
-        let should_disable = if cfg.keep_tailscale {
-            false
-        } else if cfg.yes {
-            true
-        } else {
-            prompt_yes_no("Tailscale is UP. Turn Tailscale off for this session?")
-        };
-
-        if should_disable {
-            match run_sudo(&["tailscale", "down"], &mut cached_pw) {
-                Ok(0) => {
-                    tailscale_disabled_by_us = true;
-                    log_verbose(cfg.verbose, "tailscale disabled");
-                }
-                Ok(c) => eprintln!("warning: tailscale down exited with code {c}; continuing with Tailscale up"),
-                Err(e) => eprintln!("warning: failed to disable tailscale ({e}); continuing with Tailscale up"),
+    if check_tailscale_is_up() && !cfg.keep_tailscale {
+        match run_sudo(&["tailscale", "down"], &mut cached_pw) {
+            Ok(0) => {
+                tailscale_disabled_by_us = true;
+                log_verbose(cfg.verbose, "tailscale disabled");
             }
+            Ok(c) => eprintln!("warning: tailscale down exited with code {c}; continuing with Tailscale up"),
+            Err(e) => eprintln!("warning: failed to disable tailscale ({e}); continuing with Tailscale up"),
         }
     }
 
