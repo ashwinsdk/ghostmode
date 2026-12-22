@@ -11,6 +11,7 @@ const REQUIRED_BINS: &[(&str, &str)] = &[
     ("proxychains4", "proxychains4"),
     ("obfs4proxy", "obfs4proxy"),
     ("ufw", "ufw"),
+    ("iptables", "iptables"),
 ];
 
 pub struct InitConfig {

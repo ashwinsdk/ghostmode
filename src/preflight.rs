@@ -21,6 +21,8 @@ pub struct GhostState {
     pub active: bool,
     pub session: String,
     pub tailscale_disabled_by_us: bool,
+    #[serde(default)]
+    pub transparent_tor: bool,
     pub tor_exit_ip: Option<String>,
     pub lan_isolated: Option<bool>,
 }
@@ -254,6 +256,101 @@ pub fn load_state() -> Option<GhostState> {
     serde_json::from_str(&raw).ok()
 }
 
+fn detect_tor_uid() -> Result<String, String> {
+    for user in ["debian-tor", "tor", "_tor"] {
+        if let Ok(out) = Command::new("id").args(["-u", user]).output() {
+            if out.status.success() {
+                let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) {
+                    return Ok(uid);
+                }
+            }
+        }
+    }
+    Err("Could not find Tor daemon user (debian-tor/tor)".to_string())
+}
+
+pub fn build_tor_nat_rules(tor_uid: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-m", "owner", "--uid-owner", tor_uid, "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-o", "lo", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "127.0.0.0/8", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "10.192.0.0/10", "-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "9040"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "5353"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "5353"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "10.0.0.0/8", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "172.16.0.0/12", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "192.168.0.0/16", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-d", "100.64.0.0/10", "-j", "RETURN"],
+        vec!["-t", "nat", "-A", "GHOSTMODE_NAT", "-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "9040"],
+    ]
+    .into_iter()
+    .map(|r| r.into_iter().map(String::from).collect())
+    .collect()
+}
+
+pub fn build_tor_filter_rules(tor_uid: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["-A", "GHOSTMODE_OUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-o", "lo", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-m", "owner", "--uid-owner", tor_uid, "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-d", "127.0.0.0/8", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-o", "tailscale0", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-d", "100.64.0.0/10", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-d", "192.168.0.0/16", "-j", "RETURN"],
+        vec!["-A", "GHOSTMODE_OUT", "-j", "REJECT"],
+    ]
+    .into_iter()
+    .map(|r| r.into_iter().map(String::from).collect())
+    .collect()
+}
+
+fn run_iptables(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
+    let mut cmd_args = vec!["iptables"];
+    cmd_args.extend_from_slice(args);
+    let code = run_sudo(&cmd_args, pw)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("iptables {} exited with {code}", args.join(" ")))
+    }
+}
+
+pub fn remove_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
+    let _ = run_iptables(&["-t", "nat", "-D", "OUTPUT", "-j", "GHOSTMODE_NAT"], pw);
+    let _ = run_iptables(&["-t", "nat", "-F", "GHOSTMODE_NAT"], pw);
+    let _ = run_iptables(&["-t", "nat", "-X", "GHOSTMODE_NAT"], pw);
+
+    let _ = run_iptables(&["-D", "OUTPUT", "-j", "GHOSTMODE_OUT"], pw);
+    let _ = run_iptables(&["-F", "GHOSTMODE_OUT"], pw);
+    let _ = run_iptables(&["-X", "GHOSTMODE_OUT"], pw);
+
+    log_verbose(verbose, "removed transparent Tor iptables rules");
+    Ok(())
+}
+
+pub fn apply_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
+    let tor_uid = detect_tor_uid()?;
+    let _ = remove_tor_iptables(pw, false);
+
+    run_iptables(&["-t", "nat", "-N", "GHOSTMODE_NAT"], pw)?;
+    for rule in build_tor_nat_rules(&tor_uid) {
+        let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+        run_iptables(&refs, pw)?;
+    }
+    run_iptables(&["-t", "nat", "-I", "OUTPUT", "1", "-j", "GHOSTMODE_NAT"], pw)?;
+
+    run_iptables(&["-N", "GHOSTMODE_OUT"], pw)?;
+    for rule in build_tor_filter_rules(&tor_uid) {
+        let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+        run_iptables(&refs, pw)?;
+    }
+    run_iptables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT"], pw)?;
+
+    log_verbose(verbose, &format!("enabled transparent Tor iptables rules (tor uid {tor_uid})"));
+    Ok(())
+}
+
 pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
     let mut cached_pw: Option<String> = None;
 
@@ -285,6 +382,8 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         }
     }
 
+    apply_tor_iptables(&mut cached_pw, cfg.verbose)?;
+
     let (lan_isolated, tor_ip) = thread::scope(|s| {
         let lan_handle = s.spawn(|| {
             Command::new("ping")
@@ -298,18 +397,11 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         });
 
         let tor_handle = s.spawn(|| {
-            let out = Command::new("proxychains4")
-                .args([
-                    "-q",
-                    "curl",
-                    "-s",
-                    "--max-time",
-                    "15",
-                    "https://check.torproject.org/api/ip",
-                ])
+            let out = Command::new("curl")
+                .args(["-s", "--max-time", "15", "https://check.torproject.org/api/ip"])
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("Failed to run proxychains4 curl: {e}"))?;
+                .map_err(|e| format!("Failed to run curl: {e}"))?;
 
             if !out.status.success() {
                 return Err(format!("Tor check exited with {:?}", out.status.code()));
@@ -317,7 +409,7 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
             let body = String::from_utf8_lossy(&out.stdout);
             match parse_tor_check(&body) {
                 Some((true, ip)) => Ok(ip),
-                _ => Err("Tor routing verification failed (not routed through Tor)".to_string()),
+                _ => Err("Transparent Tor verification failed (traffic not routed through Tor)".to_string()),
             }
         });
 
@@ -328,7 +420,13 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         (lan_res, tor_res)
     });
 
-    let tor_exit_ip = tor_ip?;
+    let tor_exit_ip = match tor_ip {
+        Ok(ip) => ip,
+        Err(e) => {
+            let _ = remove_tor_iptables(&mut cached_pw, cfg.verbose);
+            return Err(e);
+        }
+    };
     log_verbose(cfg.verbose, &format!("Tor active (exit IP: {tor_exit_ip})"));
     if let Some(isolated) = lan_isolated {
         log_verbose(cfg.verbose, &format!("LAN isolated: {isolated}"));
@@ -338,6 +436,7 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         active: true,
         session: cfg.session.clone(),
         tailscale_disabled_by_us,
+        transparent_tor: true,
         tor_exit_ip: Some(tor_exit_ip),
         lan_isolated,
     };
@@ -350,6 +449,8 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
 pub fn run_stop(cfg: &StopConfig) -> Result<(), String> {
     let mut cached_pw: Option<String> = None;
     let state = load_state();
+
+    remove_tor_iptables(&mut cached_pw, cfg.verbose)?;
 
     if let Some(ref st) = state {
         if st.tailscale_disabled_by_us && !check_tailscale_is_up() {
@@ -426,11 +527,25 @@ mod tests {
             active: true,
             session: "ghostmode".to_string(),
             tailscale_disabled_by_us: true,
+            transparent_tor: true,
             tor_exit_ip: Some("185.220.101.5".to_string()),
             lan_isolated: Some(true),
         };
         let raw = serde_json::to_string(&st).expect("serialize");
         let parsed: GhostState = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(st, parsed);
+    }
+
+    #[test]
+    fn builds_transparent_tor_nat_and_filter_rules() {
+        let nat = build_tor_nat_rules("123");
+        assert!(nat.iter().any(|r| r.contains(&"123".to_string()) && r.contains(&"RETURN".to_string())));
+        assert!(nat.iter().any(|r| r.contains(&"5353".to_string())));
+        assert!(nat.iter().any(|r| r.contains(&"9040".to_string())));
+        assert!(nat.iter().any(|r| r.contains(&"100.64.0.0/10".to_string())));
+
+        let filter = build_tor_filter_rules("123");
+        assert!(filter.iter().any(|r| r.contains(&"123".to_string()) && r.contains(&"ACCEPT".to_string())));
+        assert_eq!(filter.last().unwrap().last().unwrap(), "REJECT");
     }
 }
