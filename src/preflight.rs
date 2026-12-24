@@ -322,7 +322,7 @@ pub fn build_tor_nat_rules(tor_uid: &str) -> Vec<Vec<String>> {
 
 pub fn build_tor_filter_rules(tor_uid: &str) -> Vec<Vec<String>> {
     vec![
-        vec!["-A", "GHOSTMODE_OUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT", "-p", "tcp", "--sport", "22", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
         vec!["-A", "GHOSTMODE_OUT", "-o", "lo", "-j", "ACCEPT"],
         vec!["-A", "GHOSTMODE_OUT", "-m", "owner", "--uid-owner", tor_uid, "-j", "ACCEPT"],
         vec!["-A", "GHOSTMODE_OUT", "-d", "127.0.0.0/8", "-j", "ACCEPT"],
@@ -330,6 +330,16 @@ pub fn build_tor_filter_rules(tor_uid: &str) -> Vec<Vec<String>> {
         vec!["-A", "GHOSTMODE_OUT", "-d", "100.64.0.0/10", "-j", "ACCEPT"],
         vec!["-A", "GHOSTMODE_OUT", "-d", "192.168.0.0/16", "-j", "RETURN"],
         vec!["-A", "GHOSTMODE_OUT", "-j", "REJECT"],
+    ]
+    .into_iter()
+    .map(|r| r.into_iter().map(String::from).collect())
+    .collect()
+}
+
+pub fn build_tor_ip6_filter_rules() -> Vec<Vec<String>> {
+    vec![
+        vec!["-A", "GHOSTMODE_OUT6", "-o", "lo", "-j", "ACCEPT"],
+        vec!["-A", "GHOSTMODE_OUT6", "-j", "REJECT"],
     ]
     .into_iter()
     .map(|r| r.into_iter().map(String::from).collect())
@@ -347,6 +357,17 @@ fn run_iptables(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
     }
 }
 
+fn run_ip6tables(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
+    let mut cmd_args = vec!["ip6tables"];
+    cmd_args.extend_from_slice(args);
+    let code = run_sudo(&cmd_args, pw)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("ip6tables {} exited with {code}", args.join(" ")))
+    }
+}
+
 pub fn remove_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
     let _ = run_sudo_quiet(&["iptables", "-t", "nat", "-D", "OUTPUT", "-j", "GHOSTMODE_NAT"], pw);
     let _ = run_sudo_quiet(&["iptables", "-t", "nat", "-F", "GHOSTMODE_NAT"], pw);
@@ -356,7 +377,11 @@ pub fn remove_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(),
     let _ = run_sudo_quiet(&["iptables", "-F", "GHOSTMODE_OUT"], pw);
     let _ = run_sudo_quiet(&["iptables", "-X", "GHOSTMODE_OUT"], pw);
 
-    log_verbose(verbose, "removed transparent Tor iptables rules");
+    let _ = run_sudo_quiet(&["ip6tables", "-D", "OUTPUT", "-j", "GHOSTMODE_OUT6"], pw);
+    let _ = run_sudo_quiet(&["ip6tables", "-F", "GHOSTMODE_OUT6"], pw);
+    let _ = run_sudo_quiet(&["ip6tables", "-X", "GHOSTMODE_OUT6"], pw);
+
+    log_verbose(verbose, "removed transparent Tor iptables/ip6tables rules");
     Ok(())
 }
 
@@ -377,6 +402,15 @@ pub fn apply_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), 
         run_iptables(&refs, pw)?;
     }
     run_iptables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT"], pw)?;
+
+    if init::command_exists("ip6tables") {
+        run_ip6tables(&["-N", "GHOSTMODE_OUT6"], pw)?;
+        for rule in build_tor_ip6_filter_rules() {
+            let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+            run_ip6tables(&refs, pw)?;
+        }
+        run_ip6tables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT6"], pw)?;
+    }
 
     log_verbose(verbose, &format!("enabled transparent Tor iptables rules (tor uid {tor_uid})"));
     Ok(())
@@ -594,6 +628,14 @@ mod tests {
 
         let filter = build_tor_filter_rules("123");
         assert!(filter.iter().any(|r| r.contains(&"123".to_string()) && r.contains(&"ACCEPT".to_string())));
+        assert!(filter
+            .iter()
+            .filter(|r| r.contains(&"ESTABLISHED,RELATED".to_string()))
+            .all(|r| r.contains(&"22".to_string())));
         assert_eq!(filter.last().unwrap().last().unwrap(), "REJECT");
+
+        let ip6 = build_tor_ip6_filter_rules();
+        assert_eq!(ip6.len(), 2);
+        assert_eq!(ip6.last().unwrap().last().unwrap(), "REJECT");
     }
 }
