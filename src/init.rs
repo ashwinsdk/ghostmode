@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::egress::EgressMode;
 use crate::preflight::{init_marker_path, log_verbose, run_sudo, run_sudo_with_stdin};
 
 const REQUIRED_BINS: &[(&str, &str)] = &[
@@ -64,6 +65,39 @@ pub fn proxychains_is_configured(content: &str) -> bool {
 pub fn ufw_has_lan_deny(status_output: &str, lan_cidr: &str) -> bool {
     let lower = status_output.to_ascii_lowercase();
     lower.contains("status: active") && lower.contains(&lan_cidr.to_ascii_lowercase()) && lower.contains("deny")
+}
+
+/// Ensures mode-specific packages are installed when using vpn, multihop, or tor-exit.
+pub fn ensure_mode_tools(
+    mode: EgressMode,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<(), String> {
+    let required: &[(&str, &str)] = match mode {
+        EgressMode::Tor => &[],
+        EgressMode::Vpn => &[("wg", "wireguard-tools"), ("wg-quick", "wireguard-tools")],
+        EgressMode::Multihop => &[
+            ("wg", "wireguard-tools"),
+            ("wg-quick", "wireguard-tools"),
+            ("ip", "iproute2"),
+        ],
+        EgressMode::TorExit => &[("openvpn", "openvpn")],
+    };
+    let mut missing: Vec<&str> = required
+        .iter()
+        .filter(|(bin, _)| !command_exists(bin))
+        .map(|(_, pkg)| *pkg)
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        log_verbose(verbose, &format!("installing mode packages: {}", missing.join(", ")));
+        run_sudo(&["apt-get", "update"], pw)?;
+        let mut args = vec!["apt-get", "install", "-y"];
+        args.extend_from_slice(&missing);
+        run_sudo(&args, pw)?;
+    }
+    Ok(())
 }
 
 /// Runs idempotent first-time setup derived from setup-guide.md, isolation-guide.md, and commands.md.

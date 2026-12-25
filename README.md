@@ -36,6 +36,10 @@ ghostmode init
 
 ## Options
 
+- `--mode <tor|vpn|multihop|tor-exit>`: Egress mode (default: `tor`)
+- `--wg-iface <name>`: WireGuard interface/config name for `vpn` or `multihop` entry (default: `wg0`)
+- `--wg-exit-iface <name>`: Exit WireGuard interface/config name for `multihop` (default: `wg1`)
+- `--ovpn-config <path>`: OpenVPN TCP config path for `tor-exit` (default: `/etc/openvpn/client/tor-exit.ovpn`)
 - `--session <name>`: Detached `tmux` session name (default: `ghostmode`)
 - `--lan-host <ip>`: LAN host to probe for isolation (default: `192.168.1.113`)
 - `--gateway <ip>`: Router gateway IP allowed by `ufw` (default: `192.168.1.1`)

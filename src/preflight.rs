@@ -6,6 +6,10 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
+use crate::egress::{
+    apply_multihop_mode, apply_tor_exit_mode, apply_vpn_mode, remove_multihop_mode,
+    remove_tor_exit_mode, remove_vpn_iptables, remove_vpn_mode, EgressMode,
+};
 use crate::init::{self, InitConfig};
 
 #[derive(Debug, Deserialize)]
@@ -22,12 +26,22 @@ pub struct GhostState {
     pub session: String,
     pub tailscale_disabled_by_us: bool,
     #[serde(default)]
+    pub mode: EgressMode,
+    #[serde(default)]
+    pub vpn_iface: Option<String>,
+    #[serde(default)]
+    pub wg_exit_iface: Option<String>,
+    #[serde(default)]
     pub transparent_tor: bool,
     pub tor_exit_ip: Option<String>,
     pub lan_isolated: Option<bool>,
 }
 
 pub struct StartConfig {
+    pub mode: EgressMode,
+    pub wg_iface: String,
+    pub wg_exit_iface: String,
+    pub ovpn_config: String,
     pub session: String,
     pub lan_host: String,
     pub init: InitConfig,
@@ -287,7 +301,7 @@ pub fn load_state() -> Option<GhostState> {
     serde_json::from_str(&raw).ok()
 }
 
-fn detect_tor_uid() -> Result<String, String> {
+pub fn detect_tor_uid() -> Result<String, String> {
     for user in ["debian-tor", "tor", "_tor"] {
         if let Ok(out) = Command::new("id").args(["-u", user]).output() {
             if out.status.success() {
@@ -385,9 +399,25 @@ pub fn remove_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(),
     Ok(())
 }
 
+pub fn apply_ip6_killswitch(pw: &mut Option<String>) -> Result<(), String> {
+    if init::command_exists("ip6tables") {
+        let _ = run_sudo_quiet(&["ip6tables", "-D", "OUTPUT", "-j", "GHOSTMODE_OUT6"], pw);
+        let _ = run_sudo_quiet(&["ip6tables", "-F", "GHOSTMODE_OUT6"], pw);
+        let _ = run_sudo_quiet(&["ip6tables", "-X", "GHOSTMODE_OUT6"], pw);
+        run_ip6tables(&["-N", "GHOSTMODE_OUT6"], pw)?;
+        for rule in build_tor_ip6_filter_rules() {
+            let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+            run_ip6tables(&refs, pw)?;
+        }
+        run_ip6tables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT6"], pw)?;
+    }
+    Ok(())
+}
+
 pub fn apply_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
     let tor_uid = detect_tor_uid()?;
     let _ = remove_tor_iptables(pw, false);
+    remove_vpn_iptables(pw);
 
     run_iptables(&["-t", "nat", "-N", "GHOSTMODE_NAT"], pw)?;
     for rule in build_tor_nat_rules(&tor_uid) {
@@ -403,17 +433,21 @@ pub fn apply_tor_iptables(pw: &mut Option<String>, verbose: bool) -> Result<(), 
     }
     run_iptables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT"], pw)?;
 
-    if init::command_exists("ip6tables") {
-        run_ip6tables(&["-N", "GHOSTMODE_OUT6"], pw)?;
-        for rule in build_tor_ip6_filter_rules() {
-            let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
-            run_ip6tables(&refs, pw)?;
-        }
-        run_ip6tables(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_OUT6"], pw)?;
-    }
+    apply_ip6_killswitch(pw)?;
 
     log_verbose(verbose, &format!("enabled transparent Tor iptables rules (tor uid {tor_uid})"));
     Ok(())
+}
+
+fn probe_lan_isolation(lan_host: &str) -> Option<bool> {
+    Command::new("ping")
+        .args(["-c", "1", "-W", "2", lan_host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|st| !st.success())
+        .ok()
 }
 
 pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
@@ -421,6 +455,9 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
 
     if !cfg.skip_init && init::needs_init() {
         init::run_init(&cfg.init, &mut cached_pw, cfg.verbose)?;
+    }
+    if !cfg.skip_init {
+        init::ensure_mode_tools(cfg.mode, &mut cached_pw, cfg.verbose)?;
     }
 
     ensure_tmux_session(&cfg.session, cfg.verbose)?;
@@ -437,52 +474,59 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         }
     }
 
-    apply_tor_iptables(&mut cached_pw, cfg.verbose)?;
-
-    let (lan_isolated, tor_ip) = thread::scope(|s| {
-        let lan_handle = s.spawn(|| {
-            Command::new("ping")
-                .args(["-c", "1", "-W", "2", &cfg.lan_host])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|st| !st.success())
-                .ok()
-        });
-
-        let tor_handle = s.spawn(|| {
-            let out = Command::new("curl")
-                .args(["-s", "--max-time", "15", "https://check.torproject.org/api/ip"])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed to run curl: {e}"))?;
-
-            if !out.status.success() {
-                return Err(format!("Tor check exited with {:?}", out.status.code()));
+    let (lan_isolated, egress_ip) = match cfg.mode {
+        EgressMode::Tor => {
+            apply_tor_iptables(&mut cached_pw, cfg.verbose)?;
+            let (lan, tor_res) = thread::scope(|s| {
+                let lan_h = s.spawn(|| probe_lan_isolation(&cfg.lan_host));
+                let tor_h = s.spawn(|| {
+                    let out = Command::new("curl")
+                        .args(["-s", "--max-time", "15", "https://check.torproject.org/api/ip"])
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|e| format!("Failed to run curl: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!("Tor check exited with {:?}", out.status.code()));
+                    }
+                    let body = String::from_utf8_lossy(&out.stdout);
+                    match parse_tor_check(&body) {
+                        Some((true, ip)) => Ok(ip),
+                        _ => Err("Transparent Tor verification failed (traffic not routed through Tor)".to_string()),
+                    }
+                });
+                (
+                    lan_h.join().unwrap_or(None),
+                    tor_h.join().unwrap_or_else(|_| Err("Tor check thread panicked".into())),
+                )
+            });
+            match tor_res {
+                Ok(ip) => (lan, ip),
+                Err(e) => {
+                    let _ = remove_tor_iptables(&mut cached_pw, cfg.verbose);
+                    return Err(e);
+                }
             }
-            let body = String::from_utf8_lossy(&out.stdout);
-            match parse_tor_check(&body) {
-                Some((true, ip)) => Ok(ip),
-                _ => Err("Transparent Tor verification failed (traffic not routed through Tor)".to_string()),
-            }
-        });
-
-        let lan_res = lan_handle.join().unwrap_or(None);
-        let tor_res = tor_handle
-            .join()
-            .unwrap_or_else(|_| Err("Tor check thread panicked".to_string()));
-        (lan_res, tor_res)
-    });
-
-    let tor_exit_ip = match tor_ip {
-        Ok(ip) => ip,
-        Err(e) => {
-            let _ = remove_tor_iptables(&mut cached_pw, cfg.verbose);
-            return Err(e);
+        }
+        EgressMode::Vpn => {
+            let ip = apply_vpn_mode(&cfg.wg_iface, &mut cached_pw, cfg.verbose)?;
+            (probe_lan_isolation(&cfg.lan_host), ip)
+        }
+        EgressMode::Multihop => {
+            let ip = apply_multihop_mode(
+                &cfg.wg_iface,
+                &cfg.wg_exit_iface,
+                &mut cached_pw,
+                cfg.verbose,
+            )?;
+            (probe_lan_isolation(&cfg.lan_host), ip)
+        }
+        EgressMode::TorExit => {
+            let ip = apply_tor_exit_mode(&cfg.ovpn_config, &mut cached_pw, cfg.verbose)?;
+            (probe_lan_isolation(&cfg.lan_host), ip)
         }
     };
-    log_verbose(cfg.verbose, &format!("Tor active (exit IP: {tor_exit_ip})"));
+
+    log_verbose(cfg.verbose, &format!("{} active (egress IP: {egress_ip})", cfg.mode.as_str()));
     if let Some(isolated) = lan_isolated {
         log_verbose(cfg.verbose, &format!("LAN isolated: {isolated}"));
     }
@@ -491,8 +535,12 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         active: true,
         session: cfg.session.clone(),
         tailscale_disabled_by_us,
-        transparent_tor: true,
-        tor_exit_ip: Some(tor_exit_ip),
+        mode: cfg.mode,
+        vpn_iface: matches!(cfg.mode, EgressMode::Vpn | EgressMode::Multihop)
+            .then(|| cfg.wg_iface.clone()),
+        wg_exit_iface: (cfg.mode == EgressMode::Multihop).then(|| cfg.wg_exit_iface.clone()),
+        transparent_tor: cfg.mode == EgressMode::Tor,
+        tor_exit_ip: Some(egress_ip),
         lan_isolated,
     };
     save_state(&state)?;
@@ -505,7 +553,28 @@ pub fn run_stop(cfg: &StopConfig) -> Result<(), String> {
     let mut cached_pw: Option<String> = None;
     let state = load_state();
 
-    remove_tor_iptables(&mut cached_pw, cfg.verbose)?;
+    if let Some(ref st) = state {
+        match st.mode {
+            EgressMode::Tor => {
+                remove_tor_iptables(&mut cached_pw, cfg.verbose)?;
+            }
+            EgressMode::Vpn => {
+                let iface = st.vpn_iface.as_deref().unwrap_or("wg0");
+                remove_vpn_mode(iface, &mut cached_pw, cfg.verbose)?;
+            }
+            EgressMode::Multihop => {
+                let entry = st.vpn_iface.as_deref().unwrap_or("wg0");
+                let exit = st.wg_exit_iface.as_deref().unwrap_or("wg1");
+                remove_multihop_mode(entry, exit, &mut cached_pw, cfg.verbose)?;
+            }
+            EgressMode::TorExit => {
+                remove_tor_exit_mode(&mut cached_pw, cfg.verbose)?;
+            }
+        }
+    } else {
+        remove_vpn_iptables(&mut cached_pw);
+        remove_tor_iptables(&mut cached_pw, cfg.verbose)?;
+    }
 
     if let Some(ref st) = state {
         if st.tailscale_disabled_by_us && !check_tailscale_is_up() {
@@ -559,10 +628,11 @@ pub fn run_status() -> Result<(), String> {
     match load_state() {
         Some(st) if st.active => {
             println!("status: active");
+            println!("mode: {}", st.mode.as_str());
             println!("session: {}", st.session);
             println!("transparent_tor: {}", st.transparent_tor);
             println!(
-                "tor_exit_ip: {}",
+                "egress_ip: {}",
                 st.tor_exit_ip.as_deref().unwrap_or("unknown")
             );
             println!(
@@ -609,7 +679,10 @@ mod tests {
             active: true,
             session: "ghostmode".to_string(),
             tailscale_disabled_by_us: true,
-            transparent_tor: true,
+            mode: EgressMode::Vpn,
+            vpn_iface: Some("wg0".to_string()),
+            wg_exit_iface: None,
+            transparent_tor: false,
             tor_exit_ip: Some("185.220.101.5".to_string()),
             lan_isolated: Some(true),
         };

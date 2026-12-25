@@ -1,3 +1,4 @@
+mod egress;
 mod init;
 mod preflight;
 
@@ -5,6 +6,7 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
+use egress::EgressMode;
 use init::InitConfig;
 use preflight::{run_start, run_status, run_stop, StartConfig, StopConfig};
 
@@ -13,6 +15,22 @@ use preflight::{run_start, run_status, run_stop, StartConfig, StopConfig};
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// Egress routing mode (tor, vpn, multihop, tor-exit)
+    #[arg(long, value_enum, default_value_t = EgressMode::Tor)]
+    mode: EgressMode,
+
+    /// WireGuard interface/config name for vpn mode (or entry hop in multihop)
+    #[arg(long, default_value = "wg0")]
+    wg_iface: String,
+
+    /// Exit WireGuard interface/config name for multihop mode
+    #[arg(long, default_value = "wg1")]
+    wg_exit_iface: String,
+
+    /// OpenVPN config path for tor-exit mode
+    #[arg(long, default_value = "/etc/openvpn/client/tor-exit.ovpn")]
+    ovpn_config: String,
 
     /// Detached tmux session name
     #[arg(long, default_value = "ghostmode")]
@@ -102,6 +120,10 @@ fn main() {
             .map(|()| println!("initialized"))
         }
         None => run_start(&StartConfig {
+            mode: cli.mode,
+            wg_iface: cli.wg_iface,
+            wg_exit_iface: cli.wg_exit_iface,
+            ovpn_config: cli.ovpn_config,
             session: cli.session,
             lan_host: cli.lan_host,
             init: InitConfig {

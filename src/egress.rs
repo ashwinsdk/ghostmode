@@ -1,0 +1,702 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+
+use crate::init;
+use crate::preflight::{
+    apply_ip6_killswitch, detect_tor_uid, log_verbose, remove_tor_iptables, run_sudo,
+    run_sudo_quiet, run_sudo_with_stdin,
+};
+
+const MULTIHOP_NETNS: &str = "ghost_exit";
+const MULTIHOP_TABLE: &str = "51821";
+const OPENVPN_PID_FILE: &str = "/run/ghostmode-openvpn.pid";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum EgressMode {
+    #[default]
+    Tor,
+    Vpn,
+    Multihop,
+    TorExit,
+}
+
+impl EgressMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EgressMode::Tor => "tor",
+            EgressMode::Vpn => "vpn",
+            EgressMode::Multihop => "multihop",
+            EgressMode::TorExit => "tor-exit",
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WgConfig {
+    pub private_key: String,
+    pub addresses: Vec<String>,
+    pub dns: Vec<String>,
+    pub public_key: String,
+    pub preshared_key: Option<String>,
+    pub endpoint: String,
+    pub allowed_ips: String,
+}
+
+impl WgConfig {
+    pub fn ipv4_address(&self) -> Option<&str> {
+        self.addresses
+            .iter()
+            .map(String::as_str)
+            .find(|a| !a.contains(':'))
+    }
+
+    pub fn ipv4_dns(&self) -> Vec<&str> {
+        self.dns
+            .iter()
+            .map(String::as_str)
+            .filter(|d| !d.contains(':'))
+            .collect()
+    }
+
+    pub fn to_wg_setconf(&self) -> String {
+        let mut out = format!(
+            "[Interface]\nPrivateKey = {}\n\n[Peer]\nPublicKey = {}\n",
+            self.private_key, self.public_key
+        );
+        if let Some(ref psk) = self.preshared_key {
+            out.push_str(&format!("PresharedKey = {psk}\n"));
+        }
+        out.push_str(&format!(
+            "Endpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = 25\n",
+            self.endpoint,
+            if self.allowed_ips.is_empty() {
+                "0.0.0.0/0"
+            } else {
+                &self.allowed_ips
+            }
+        ));
+        out
+    }
+}
+
+pub fn parse_wg_config(raw: &str) -> Result<WgConfig, String> {
+    let mut cfg = WgConfig::default();
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "privatekey" => cfg.private_key = val.to_string(),
+            "address" => {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.addresses.push(item.to_string());
+                }
+            }
+            "dns" => {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.dns.push(item.to_string());
+                }
+            }
+            "publickey" => cfg.public_key = val.to_string(),
+            "presharedkey" => cfg.preshared_key = Some(val.to_string()),
+            "endpoint" => cfg.endpoint = val.to_string(),
+            "allowedips" => cfg.allowed_ips = val.to_string(),
+            _ => {}
+        }
+    }
+    if cfg.private_key.is_empty() || cfg.public_key.is_empty() || cfg.endpoint.is_empty() {
+        return Err("Invalid WireGuard config: missing PrivateKey, PublicKey, or Endpoint".into());
+    }
+    Ok(cfg)
+}
+
+pub fn build_vpn_filter_rules(
+    iface: &str,
+    fwmark: Option<&str>,
+    allow_tor_uid: Option<&str>,
+) -> Vec<Vec<String>> {
+    let mut rules = vec![
+        vec![
+            "-A",
+            "GHOSTMODE_VPN_OUT",
+            "-p",
+            "tcp",
+            "--sport",
+            "22",
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-o", "lo", "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "127.0.0.0/8", "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-o", iface, "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    ];
+    if let Some(mark) = fwmark {
+        rules.push(
+            vec![
+                "-A",
+                "GHOSTMODE_VPN_OUT",
+                "-m",
+                "mark",
+                "--mark",
+                mark,
+                "-j",
+                "ACCEPT",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+    }
+    if let Some(uid) = allow_tor_uid {
+        rules.push(
+            vec![
+                "-A",
+                "GHOSTMODE_VPN_OUT",
+                "-m",
+                "owner",
+                "--uid-owner",
+                uid,
+                "-j",
+                "ACCEPT",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+    }
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-o", "tailscale0", "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "100.64.0.0/10", "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "192.168.0.0/16", "-j", "RETURN"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-j", "REJECT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules
+}
+
+fn run_iptables_cmd(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
+    let mut full = vec!["iptables"];
+    full.extend_from_slice(args);
+    let code = run_sudo(&full, pw)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("iptables {} exited with {code}", args.join(" ")))
+    }
+}
+
+pub fn remove_vpn_iptables(pw: &mut Option<String>) {
+    let _ = run_sudo_quiet(&["iptables", "-D", "OUTPUT", "-j", "GHOSTMODE_VPN_OUT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-F", "GHOSTMODE_VPN_OUT"], pw);
+    let _ = run_sudo_quiet(&["iptables", "-X", "GHOSTMODE_VPN_OUT"], pw);
+}
+
+fn apply_vpn_iptables(
+    iface: &str,
+    fwmark: Option<&str>,
+    allow_tor_uid: Option<&str>,
+    pw: &mut Option<String>,
+) -> Result<(), String> {
+    let _ = remove_tor_iptables(pw, false);
+    remove_vpn_iptables(pw);
+
+    run_iptables_cmd(&["-N", "GHOSTMODE_VPN_OUT"], pw)?;
+    for rule in build_vpn_filter_rules(iface, fwmark, allow_tor_uid) {
+        let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+        run_iptables_cmd(&refs, pw)?;
+    }
+    run_iptables_cmd(&["-I", "OUTPUT", "1", "-j", "GHOSTMODE_VPN_OUT"], pw)?;
+    apply_ip6_killswitch(pw)?;
+    Ok(())
+}
+
+fn read_wg_fwmark(iface: &str, pw: &mut Option<String>) -> Option<String> {
+    let mut cmd = Command::new("sudo");
+    if pw.is_none() {
+        cmd.arg("-n");
+    }
+    let out = cmd
+        .args(["wg", "show", iface, "fwmark"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() || val == "off" {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn pin_resolvectl_dns(iface: &str, dns_servers: &[&str], pw: &mut Option<String>) {
+    if dns_servers.is_empty() || !init::command_exists("resolvectl") {
+        return;
+    }
+    let mut args = vec!["resolvectl", "dns", iface];
+    args.extend_from_slice(dns_servers);
+    let _ = run_sudo(&args, pw);
+    let _ = run_sudo(&["resolvectl", "domain", iface, "~."], pw);
+}
+
+fn revert_resolvectl_dns(iface: &str, pw: &mut Option<String>) {
+    if init::command_exists("resolvectl") {
+        let _ = run_sudo_quiet(&["resolvectl", "revert", iface], pw);
+    }
+}
+
+pub fn query_public_ipv4() -> Result<String, String> {
+    let out = Command::new("curl")
+        .args([
+            "-4",
+            "-sS",
+            "--max-time",
+            "20",
+            "--retry",
+            "1",
+            "https://api.ipify.org",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run curl egress check: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Egress IP check exited with {:?}", out.status.code()));
+    }
+    let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ip.is_empty() {
+        return Err("Empty egress IP response".into());
+    }
+    Ok(ip)
+}
+
+pub fn apply_vpn_mode(
+    wg_iface: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    let conf_path = format!("/etc/wireguard/{wg_iface}.conf");
+    if !Path::new(&conf_path).exists() {
+        return Err(format!(
+            "WireGuard config not found at {conf_path}; place your .conf there first"
+        ));
+    }
+    let raw = fs::read_to_string(&conf_path)
+        .map_err(|e| format!("Failed to read {conf_path}: {e}"))?;
+    let wg_cfg = parse_wg_config(&raw)?;
+
+    let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
+    let code = run_sudo(&["wg-quick", "up", wg_iface], pw)?;
+    if code != 0 {
+        return Err(format!("wg-quick up {wg_iface} exited with {code}"));
+    }
+
+    let fwmark = read_wg_fwmark(wg_iface, pw);
+    let dns = wg_cfg.ipv4_dns();
+    pin_resolvectl_dns(wg_iface, &dns, pw);
+
+    if let Err(e) = apply_vpn_iptables(wg_iface, fwmark.as_deref(), None, pw) {
+        let _ = remove_vpn_mode(wg_iface, pw, false);
+        return Err(e);
+    }
+
+    log_verbose(verbose, &format!("WireGuard {wg_iface} up; verifying egress IP"));
+    let res = query_public_ipv4();
+    if res.is_err() {
+        let _ = remove_vpn_mode(wg_iface, pw, false);
+    }
+    res
+}
+
+pub fn remove_vpn_mode(
+    wg_iface: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<(), String> {
+    remove_vpn_iptables(pw);
+    let _ = remove_tor_iptables(pw, false);
+    revert_resolvectl_dns(wg_iface, pw);
+    let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
+    log_verbose(verbose, &format!("stopped WireGuard {wg_iface}"));
+    Ok(())
+}
+
+pub fn apply_multihop_mode(
+    wg_entry: &str,
+    wg_exit: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    let entry_path = format!("/etc/wireguard/{wg_entry}.conf");
+    let exit_path = format!("/etc/wireguard/{wg_exit}.conf");
+    if !Path::new(&entry_path).exists() || !Path::new(&exit_path).exists() {
+        return Err(format!(
+            "Multihop requires both {entry_path} (entry) and {exit_path} (exit)"
+        ));
+    }
+
+    let exit_raw =
+        fs::read_to_string(&exit_path).map_err(|e| format!("Failed to read {exit_path}: {e}"))?;
+    let exit_cfg = parse_wg_config(&exit_raw)?;
+    let exit_addr = exit_cfg
+        .ipv4_address()
+        .ok_or_else(|| format!("{exit_path} missing IPv4 Address"))?;
+
+    let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
+
+    if run_sudo(&["wg-quick", "up", wg_entry], pw)? != 0 {
+        return Err(format!("wg-quick up {wg_entry} failed"));
+    }
+    let fwmark = read_wg_fwmark(wg_entry, pw);
+
+    let setup_res = (|| -> Result<String, String> {
+        run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
+        run_sudo(
+            &[
+                "ip",
+                "link",
+                "add",
+                "veth_host",
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "veth_exit",
+            ],
+            pw,
+        )?;
+        run_sudo(&["ip", "link", "set", "veth_exit", "netns", MULTIHOP_NETNS], pw)?;
+        run_sudo(&["ip", "addr", "add", "10.200.0.1/30", "dev", "veth_host"], pw)?;
+        run_sudo(&["ip", "link", "set", "veth_host", "up"], pw)?;
+
+        run_sudo(
+            &[
+                "ip",
+                "-n",
+                MULTIHOP_NETNS,
+                "addr",
+                "add",
+                "10.200.0.2/30",
+                "dev",
+                "veth_exit",
+            ],
+            pw,
+        )?;
+        run_sudo(&["ip", "-n", MULTIHOP_NETNS, "link", "set", "lo", "up"], pw)?;
+        run_sudo(
+            &["ip", "-n", MULTIHOP_NETNS, "link", "set", "veth_exit", "up"],
+            pw,
+        )?;
+
+        run_sudo(&["ip", "link", "add", wg_exit, "type", "wireguard"], pw)?;
+        run_sudo(&["ip", "link", "set", wg_exit, "netns", MULTIHOP_NETNS], pw)?;
+        run_sudo_with_stdin(
+            &["ip", "netns", "exec", MULTIHOP_NETNS, "wg", "setconf", wg_exit, "/dev/stdin"],
+            &exit_cfg.to_wg_setconf(),
+            pw,
+        )?;
+        run_sudo(
+            &["ip", "-n", MULTIHOP_NETNS, "addr", "add", exit_addr, "dev", wg_exit],
+            pw,
+        )?;
+        run_sudo(
+            &["ip", "-n", MULTIHOP_NETNS, "link", "set", wg_exit, "mtu", "1280", "up"],
+            pw,
+        )?;
+        run_sudo(
+            &["ip", "-n", MULTIHOP_NETNS, "route", "replace", "default", "dev", wg_exit],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "sysctl",
+                "-q",
+                "-w",
+                "net.ipv4.ip_forward=1",
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "iptables",
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-o",
+                wg_exit,
+                "-j",
+                "MASQUERADE",
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "iptables",
+                "-t",
+                "mangle",
+                "-A",
+                "FORWARD",
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ],
+            pw,
+        )?;
+
+        run_sudo(
+            &[
+                "ip",
+                "route",
+                "replace",
+                "default",
+                "via",
+                "10.200.0.2",
+                "dev",
+                "veth_host",
+                "table",
+                MULTIHOP_TABLE,
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &["ip", "rule", "add", "to", "192.168.0.0/16", "lookup", "main", "priority", "90"],
+            pw,
+        )?;
+        run_sudo(
+            &["ip", "rule", "add", "to", "100.64.0.0/10", "lookup", "main", "priority", "91"],
+            pw,
+        )?;
+        if let Some(ref mark) = fwmark {
+            run_sudo(
+                &["ip", "rule", "add", "fwmark", mark, "lookup", "main", "priority", "92"],
+                pw,
+            )?;
+        }
+        run_sudo(
+            &["ip", "rule", "add", "lookup", MULTIHOP_TABLE, "priority", "100"],
+            pw,
+        )?;
+
+        let dns = exit_cfg.ipv4_dns();
+        pin_resolvectl_dns("veth_host", &dns, pw);
+        apply_vpn_iptables("veth_host", fwmark.as_deref(), None, pw)?;
+
+        log_verbose(verbose, "2-hop WireGuard multihop active; verifying egress IP");
+        query_public_ipv4()
+    })();
+
+    if setup_res.is_err() {
+        let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
+    }
+    setup_res
+}
+
+pub fn remove_multihop_mode(
+    wg_entry: &str,
+    _wg_exit: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<(), String> {
+    remove_vpn_iptables(pw);
+    let _ = remove_tor_iptables(pw, false);
+    revert_resolvectl_dns("veth_host", pw);
+    for prio in ["90", "91", "92", "100"] {
+        let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", prio], pw);
+    }
+    let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_TABLE], pw);
+    let _ = run_sudo_quiet(&["ip", "link", "del", "veth_host"], pw);
+    let _ = run_sudo_quiet(&["ip", "netns", "del", MULTIHOP_NETNS], pw);
+    let _ = run_sudo_quiet(&["wg-quick", "down", wg_entry], pw);
+    log_verbose(verbose, "stopped 2-hop WireGuard multihop");
+    Ok(())
+}
+
+pub fn apply_tor_exit_mode(
+    ovpn_config: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    if !Path::new(ovpn_config).exists() {
+        return Err(format!(
+            "OpenVPN config not found at {ovpn_config}; place a TCP .ovpn profile there first"
+        ));
+    }
+
+    let tor_uid = detect_tor_uid()?;
+    let _ = remove_tor_exit_mode(pw, false);
+
+    let code = run_sudo(
+        &[
+            "openvpn",
+            "--config",
+            ovpn_config,
+            "--proto",
+            "tcp-client",
+            "--socks-proxy",
+            "127.0.0.1",
+            "9050",
+            "--socks-proxy-retry",
+            "--daemon",
+            "--writepid",
+            OPENVPN_PID_FILE,
+        ],
+        pw,
+    )?;
+    if code != 0 {
+        return Err(format!("openvpn exited with {code}"));
+    }
+
+    let mut tun_up = false;
+    for _ in 0..30 {
+        if Command::new("ip")
+            .args(["link", "show", "tun0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            tun_up = true;
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    if !tun_up {
+        let _ = remove_tor_exit_mode(pw, false);
+        return Err("Timed out waiting for OpenVPN tun0 over Tor".into());
+    }
+
+    if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), pw) {
+        let _ = remove_tor_exit_mode(pw, false);
+        return Err(e);
+    }
+
+    log_verbose(verbose, "OpenVPN over Tor (tun0) up; verifying egress IP");
+    let res = query_public_ipv4();
+    if res.is_err() {
+        let _ = remove_tor_exit_mode(pw, false);
+    }
+    res
+}
+
+pub fn remove_tor_exit_mode(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
+    remove_vpn_iptables(pw);
+    let _ = remove_tor_iptables(pw, false);
+    if let Ok(pid) = fs::read_to_string(OPENVPN_PID_FILE) {
+        let p = pid.trim();
+        if !p.is_empty() {
+            let _ = run_sudo_quiet(&["kill", p], pw);
+        }
+    }
+    let _ = run_sudo_quiet(&["rm", "-f", OPENVPN_PID_FILE], pw);
+    log_verbose(verbose, "stopped OpenVPN over Tor");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wireguard_config_and_strips_wg_quick_keys() {
+        let raw = r#"
+[Interface]
+PrivateKey = PRIVKEY123
+Address = 10.2.0.2/32, fd00::2/128
+DNS = 10.2.0.1
+
+[Peer]
+PublicKey = PUBKEY456
+Endpoint = 198.51.100.10:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+"#;
+        let cfg = parse_wg_config(raw).expect("parse wg");
+        assert_eq!(cfg.ipv4_address(), Some("10.2.0.2/32"));
+        assert_eq!(cfg.ipv4_dns(), vec!["10.2.0.1"]);
+        let setconf = cfg.to_wg_setconf();
+        assert!(setconf.contains("PrivateKey = PRIVKEY123"));
+        assert!(!setconf.contains("DNS ="));
+        assert!(!setconf.contains("Address ="));
+    }
+
+    #[test]
+    fn builds_vpn_filter_rules_with_fwmark_and_reject() {
+        let rules = build_vpn_filter_rules("wg0", Some("0xca6c"), None);
+        assert!(rules.iter().any(|r| r.contains(&"wg0".to_string()) && r.contains(&"ACCEPT".to_string())));
+        assert!(rules.iter().any(|r| r.contains(&"0xca6c".to_string())));
+        assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+
+    #[test]
+    fn builds_tor_exit_filter_rules_with_tor_uid() {
+        let rules = build_vpn_filter_rules("tun0", None, Some("123"));
+        assert!(rules.iter().any(|r| r.contains(&"tun0".to_string())));
+        assert!(rules.iter().any(|r| r.contains(&"123".to_string())));
+        assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+}
