@@ -15,6 +15,8 @@ use crate::preflight::{
 const MULTIHOP_NETNS: &str = "ghost_exit";
 const MULTIHOP_TABLE: &str = "51821";
 const OPENVPN_PID_FILE: &str = "/run/ghostmode-openvpn.pid";
+const OPENVPN_LOG_FILE: &str = "/run/ghostmode-openvpn.log";
+const WG_RUN_DIR: &str = "/run/ghostmode";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -330,13 +332,70 @@ fn revert_resolvectl_dns(iface: &str, pw: &mut Option<String>) {
     }
 }
 
+pub fn strip_ipv6_from_wg_conf(raw: &str) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if matches!(key.as_str(), "address" | "dns" | "allowedips") {
+                let v4_items: Vec<&str> = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty() && !item.contains(':'))
+                    .collect();
+                if v4_items.is_empty() {
+                    continue;
+                }
+                out.push(format!("{} = {}", k.trim(), v4_items.join(", ")));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n") + "\n"
+}
+
+fn wg_quick_up_safe(wg_iface: &str, raw_conf: &str, pw: &mut Option<String>) -> Result<(), String> {
+    let ipv6_disabled = fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let conf_arg = if ipv6_disabled {
+        let sanitized = strip_ipv6_from_wg_conf(raw_conf);
+        let run_conf = format!("{WG_RUN_DIR}/{wg_iface}.conf");
+        run_sudo(&["mkdir", "-p", WG_RUN_DIR], pw)?;
+        run_sudo_with_stdin(&["tee", &run_conf], &sanitized, pw)?;
+        run_sudo(&["chmod", "600", &run_conf], pw)?;
+        run_conf
+    } else {
+        wg_iface.to_string()
+    };
+
+    let _ = run_sudo_quiet(&["wg-quick", "down", &conf_arg], pw);
+    let code = run_sudo(&["wg-quick", "up", &conf_arg], pw)?;
+    if code != 0 {
+        return Err(format!("wg-quick up {wg_iface} exited with {code}"));
+    }
+    Ok(())
+}
+
+fn wg_quick_down_safe(wg_iface: &str, pw: &mut Option<String>) {
+    let run_conf = format!("{WG_RUN_DIR}/{wg_iface}.conf");
+    if sudo_file_exists(&run_conf, pw) {
+        let _ = run_sudo_quiet(&["wg-quick", "down", &run_conf], pw);
+        let _ = run_sudo_quiet(&["rm", "-f", &run_conf], pw);
+    } else {
+        let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
+    }
+}
+
 pub fn query_public_ipv4() -> Result<String, String> {
     let out = Command::new("curl")
         .args([
             "-4",
             "-sS",
             "--max-time",
-            "20",
+            "30",
             "--retry",
             "1",
             "https://api.ipify.org",
@@ -368,11 +427,7 @@ pub fn apply_vpn_mode(
     let raw = sudo_read_file(&conf_path, pw)?;
     let wg_cfg = parse_wg_config(&raw)?;
 
-    let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
-    let code = run_sudo(&["wg-quick", "up", wg_iface], pw)?;
-    if code != 0 {
-        return Err(format!("wg-quick up {wg_iface} exited with {code}"));
-    }
+    wg_quick_up_safe(wg_iface, &raw, pw)?;
 
     let fwmark = read_wg_fwmark(wg_iface, pw);
     let dns = wg_cfg.ipv4_dns();
@@ -399,7 +454,7 @@ pub fn remove_vpn_mode(
     remove_vpn_iptables(pw);
     let _ = remove_tor_iptables(pw, false);
     revert_resolvectl_dns(wg_iface, pw);
-    let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
+    wg_quick_down_safe(wg_iface, pw);
     log_verbose(verbose, &format!("stopped WireGuard {wg_iface}"));
     Ok(())
 }
@@ -418,6 +473,7 @@ pub fn apply_multihop_mode(
         ));
     }
 
+    let entry_raw = sudo_read_file(&entry_path, pw)?;
     let exit_raw = sudo_read_file(&exit_path, pw)?;
     let exit_cfg = parse_wg_config(&exit_raw)?;
     let exit_addr = exit_cfg
@@ -426,9 +482,7 @@ pub fn apply_multihop_mode(
 
     let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
 
-    if run_sudo(&["wg-quick", "up", wg_entry], pw)? != 0 {
-        return Err(format!("wg-quick up {wg_entry} failed"));
-    }
+    wg_quick_up_safe(wg_entry, &entry_raw, pw)?;
     let fwmark = read_wg_fwmark(wg_entry, pw);
 
     let setup_res = (|| -> Result<String, String> {
@@ -606,7 +660,7 @@ pub fn remove_multihop_mode(
     let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_TABLE], pw);
     let _ = run_sudo_quiet(&["ip", "link", "del", "veth_host"], pw);
     let _ = run_sudo_quiet(&["ip", "netns", "del", MULTIHOP_NETNS], pw);
-    let _ = run_sudo_quiet(&["wg-quick", "down", wg_entry], pw);
+    wg_quick_down_safe(wg_entry, pw);
     log_verbose(verbose, "stopped 2-hop WireGuard multihop");
     Ok(())
 }
@@ -637,6 +691,8 @@ pub fn apply_tor_exit_mode(
             "9050",
             "--socks-proxy-retry",
             "--daemon",
+            "--log",
+            OPENVPN_LOG_FILE,
             "--writepid",
             OPENVPN_PID_FILE,
         ],
@@ -646,24 +702,23 @@ pub fn apply_tor_exit_mode(
         return Err(format!("openvpn exited with {code}"));
     }
 
-    let mut tun_up = false;
-    for _ in 0..30 {
-        if Command::new("ip")
-            .args(["link", "show", "tun0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            tun_up = true;
+    let mut tun_ready = false;
+    for _ in 0..35 {
+        let has_route = Command::new("ip")
+            .args(["route", "show", "dev", "tun0"])
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false);
+        if has_route {
+            tun_ready = true;
             break;
         }
         thread::sleep(Duration::from_secs(1));
     }
-    if !tun_up {
+    if !tun_ready {
         let _ = remove_tor_exit_mode(pw, false);
-        return Err("Timed out waiting for OpenVPN tun0 over Tor".into());
+        return Err("Timed out waiting for OpenVPN tun0 routes over Tor".into());
     }
 
     pin_resolvectl_dns("tun0", &["1.1.1.1", "9.9.9.9"], pw);
@@ -728,6 +783,17 @@ AllowedIPs = 0.0.0.0/0, ::/0
         assert!(rules.iter().any(|r| r.contains(&"wg0".to_string()) && r.contains(&"ACCEPT".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"0xca6c".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+
+    #[test]
+    fn strips_ipv6_entries_for_ipv4_only_hosts() {
+        let raw = "[Interface]\nAddress = 10.2.0.2/32, fd00::2/128\nDNS = 10.2.0.1, fd00::1\n[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\n";
+        let stripped = strip_ipv6_from_wg_conf(raw);
+        assert!(stripped.contains("Address = 10.2.0.2/32"));
+        assert!(stripped.contains("DNS = 10.2.0.1"));
+        assert!(stripped.contains("AllowedIPs = 0.0.0.0/0"));
+        assert!(!stripped.contains("::/0"));
+        assert!(!stripped.contains("fd00::"));
     }
 
     #[test]
