@@ -138,6 +138,45 @@ pub fn parse_wg_config(raw: &str) -> Result<WgConfig, String> {
     Ok(cfg)
 }
 
+fn run_sudo_ok(args: &[&str], pw: &mut Option<String>) -> Result<(), String> {
+    let code = run_sudo(args, pw)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("sudo {} exited with {code}", args.join(" ")))
+    }
+}
+
+pub fn parse_host_port(endpoint: &str) -> Result<(&str, &str), String> {
+    endpoint
+        .rsplit_once(':')
+        .filter(|(h, p)| !h.is_empty() && !p.is_empty())
+        .ok_or_else(|| format!("Invalid endpoint '{endpoint}'"))
+}
+
+fn resolve_host_via_dns(host: &str, dns_server: &str) -> Result<String, String> {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(host.to_string());
+    }
+    if init::command_exists("dig") {
+        let out = Command::new("dig")
+            .args(["+short", "+time=5", "+tries=2", "A", host, &format!("@{dns_server}")])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run dig for '{host}': {e}"))?;
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let candidate = line.trim();
+                if candidate.parse::<std::net::Ipv4Addr>().is_ok() {
+                    return Ok(candidate.to_string());
+                }
+            }
+        }
+    }
+    let resolved = resolve_endpoint_ipv4(&format!("{host}:0"))?;
+    Ok(resolved.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&resolved).to_string())
+}
+
 fn sudo_file_exists(path: &str, pw: &mut Option<String>) -> bool {
     run_sudo_quiet(&["test", "-f", path], pw)
         .map(|c| c == 0)
@@ -576,25 +615,29 @@ pub fn apply_multihop_mode(
 
     let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
 
-    let entry_endpoint_v4 = resolve_endpoint_ipv4(&entry_cfg.endpoint)?;
-    let (entry_ip, entry_port) = entry_endpoint_v4
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Invalid entry endpoint '{entry_endpoint_v4}'"))?;
-    let entry_ip = entry_ip.to_string();
+    let (entry_host, entry_port) = parse_host_port(&entry_cfg.endpoint)?;
+    let entry_ip = if entry_host.parse::<std::net::Ipv4Addr>().is_ok() {
+        entry_host.to_string()
+    } else {
+        resolve_host_via_dns(entry_host, "1.1.1.1")?
+    };
     let entry_port = entry_port.to_string();
 
-    let exit_endpoint_v4 = resolve_endpoint_ipv4(&exit_cfg.endpoint)?;
-    let (exit_ip, exit_port) = exit_endpoint_v4
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Invalid exit endpoint '{exit_endpoint_v4}'"))?;
-    let exit_ip = exit_ip.to_string();
+    let (exit_host, exit_port) = parse_host_port(&exit_cfg.endpoint)?;
+    let exit_host = exit_host.to_string();
     let exit_port = exit_port.to_string();
 
+    // Fail-closed: install kill-switch before bringing up entry wg0 or resolving exit endpoint
+    apply_vpn_iptables(wg_entry, None, None, Some((&entry_ip, &entry_port)), None, pw)?;
+
     let entry_no_table = inject_wg_table_off(&entry_raw);
-    wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
+    if let Err(e) = wg_quick_up_safe(wg_entry, &entry_no_table, true, pw) {
+        let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
+        return Err(e);
+    }
 
     let setup_res = (|| -> Result<String, String> {
-        run_sudo(
+        run_sudo_ok(
             &[
                 "ip",
                 "route",
@@ -607,7 +650,7 @@ pub fn apply_multihop_mode(
             ],
             pw,
         )?;
-        run_sudo(
+        run_sudo_ok(
             &[
                 "ip",
                 "rule",
@@ -621,7 +664,42 @@ pub fn apply_multihop_mode(
             ],
             pw,
         )?;
-        run_sudo(
+
+        // Resolve exit endpoint strictly inside wg0 so no pre-tunnel DNS leaks to LAN
+        let entry_dns = entry_cfg.ipv4_dns().into_iter().next().unwrap_or("1.1.1.1");
+        let exit_ip = if exit_host.parse::<std::net::Ipv4Addr>().is_ok() {
+            exit_host.clone()
+        } else {
+            run_sudo_ok(
+                &[
+                    "ip",
+                    "rule",
+                    "add",
+                    "to",
+                    &format!("{entry_dns}/32"),
+                    "lookup",
+                    MULTIHOP_ENTRY_TABLE,
+                    "priority",
+                    "87",
+                ],
+                pw,
+            )?;
+            let res = resolve_host_via_dns(&exit_host, entry_dns);
+            let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", "87"], pw);
+            res?
+        };
+        let exit_endpoint_v4 = format!("{exit_ip}:{exit_port}");
+
+        apply_vpn_iptables(
+            "veth_host",
+            None,
+            None,
+            Some((&entry_ip, &entry_port)),
+            Some((wg_entry, &exit_ip, &exit_port)),
+            pw,
+        )?;
+
+        run_sudo_ok(
             &[
                 "ip",
                 "rule",
@@ -635,8 +713,8 @@ pub fn apply_multihop_mode(
             ],
             pw,
         )?;
-        run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
-        run_sudo(
+        run_sudo_ok(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
+        run_sudo_ok(
             &[
                 "ip",
                 "link",
@@ -650,11 +728,11 @@ pub fn apply_multihop_mode(
             ],
             pw,
         )?;
-        run_sudo(&["ip", "link", "set", "veth_exit", "netns", MULTIHOP_NETNS], pw)?;
-        run_sudo(&["ip", "addr", "add", "10.200.0.1/30", "dev", "veth_host"], pw)?;
-        run_sudo(&["ip", "link", "set", "veth_host", "up"], pw)?;
+        run_sudo_ok(&["ip", "link", "set", "veth_exit", "netns", MULTIHOP_NETNS], pw)?;
+        run_sudo_ok(&["ip", "addr", "add", "10.200.0.1/30", "dev", "veth_host"], pw)?;
+        run_sudo_ok(&["ip", "link", "set", "veth_host", "mtu", "1280", "up"], pw)?;
 
-        run_sudo(
+        run_sudo_ok(
             &[
                 "ip",
                 "-n",
@@ -667,32 +745,55 @@ pub fn apply_multihop_mode(
             ],
             pw,
         )?;
-        run_sudo(&["ip", "-n", MULTIHOP_NETNS, "link", "set", "lo", "up"], pw)?;
-        run_sudo(
-            &["ip", "-n", MULTIHOP_NETNS, "link", "set", "veth_exit", "up"],
+        run_sudo_ok(&["ip", "-n", MULTIHOP_NETNS, "link", "set", "lo", "up"], pw)?;
+        run_sudo_ok(
+            &["ip", "-n", MULTIHOP_NETNS, "link", "set", "veth_exit", "mtu", "1280", "up"],
             pw,
         )?;
 
-        run_sudo(&["ip", "link", "add", wg_exit, "type", "wireguard"], pw)?;
-        run_sudo(&["ip", "link", "set", wg_exit, "netns", MULTIHOP_NETNS], pw)?;
+        // Harden ghost_exit netns: disable IPv6 and enforce fail-closed FORWARD policy
+        run_sudo_ok(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "sysctl",
+                "-q",
+                "-w",
+                "net.ipv6.conf.all.disable_ipv6=1",
+            ],
+            pw,
+        )?;
+        let _ = run_sudo_quiet(
+            &["ip", "netns", "exec", MULTIHOP_NETNS, "ip6tables", "-P", "OUTPUT", "DROP"],
+            pw,
+        );
+        let _ = run_sudo_quiet(
+            &["ip", "netns", "exec", MULTIHOP_NETNS, "ip6tables", "-P", "FORWARD", "DROP"],
+            pw,
+        );
+
+        run_sudo_ok(&["ip", "link", "add", wg_exit, "type", "wireguard"], pw)?;
+        run_sudo_ok(&["ip", "link", "set", wg_exit, "netns", MULTIHOP_NETNS], pw)?;
         run_sudo_with_stdin(
             &["ip", "netns", "exec", MULTIHOP_NETNS, "wg", "setconf", wg_exit, "/dev/stdin"],
             &exit_cfg.to_wg_setconf_with_endpoint(&exit_endpoint_v4),
             pw,
         )?;
-        run_sudo(
+        run_sudo_ok(
             &["ip", "-n", MULTIHOP_NETNS, "addr", "add", exit_addr, "dev", wg_exit],
             pw,
         )?;
-        run_sudo(
+        run_sudo_ok(
             &["ip", "-n", MULTIHOP_NETNS, "link", "set", wg_exit, "mtu", "1280", "up"],
             pw,
         )?;
-        run_sudo(
+        run_sudo_ok(
             &["ip", "-n", MULTIHOP_NETNS, "route", "replace", "default", "dev", wg_exit],
             pw,
         )?;
-        run_sudo(
+        run_sudo_ok(
             &[
                 "ip",
                 "netns",
@@ -702,6 +803,50 @@ pub fn apply_multihop_mode(
                 "-q",
                 "-w",
                 "net.ipv4.ip_forward=1",
+            ],
+            pw,
+        )?;
+        run_sudo_ok(
+            &["ip", "netns", "exec", MULTIHOP_NETNS, "iptables", "-P", "FORWARD", "DROP"],
+            pw,
+        )?;
+        run_sudo_ok(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "iptables",
+                "-A",
+                "FORWARD",
+                "-i",
+                "veth_exit",
+                "-o",
+                wg_exit,
+                "-j",
+                "ACCEPT",
+            ],
+            pw,
+        )?;
+        run_sudo_ok(
+            &[
+                "ip",
+                "netns",
+                "exec",
+                MULTIHOP_NETNS,
+                "iptables",
+                "-A",
+                "FORWARD",
+                "-i",
+                wg_exit,
+                "-o",
+                "veth_exit",
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "ESTABLISHED,RELATED",
+                "-j",
+                "ACCEPT",
             ],
             pw,
         )?;
@@ -774,16 +919,11 @@ pub fn apply_multihop_mode(
             pw,
         )?;
 
-        let dns = exit_cfg.ipv4_dns();
+        let mut dns = exit_cfg.ipv4_dns();
+        if dns.is_empty() {
+            dns = vec!["1.1.1.1", "1.0.0.1"];
+        }
         pin_resolvectl_dns("veth_host", &dns, pw);
-        apply_vpn_iptables(
-            "veth_host",
-            None,
-            None,
-            Some((&entry_ip, &entry_port)),
-            Some((wg_entry, &exit_ip, &exit_port)),
-            pw,
-        )?;
 
         log_verbose(verbose, "2-hop WireGuard multihop active; verifying egress IP");
         query_public_ipv4()
@@ -804,7 +944,7 @@ pub fn remove_multihop_mode(
     remove_vpn_iptables(pw);
     let _ = remove_tor_iptables(pw, false);
     revert_resolvectl_dns("veth_host", pw);
-    for prio in ["88", "89", "90", "91", "92", "100"] {
+    for prio in ["87", "88", "89", "90", "91", "92", "100"] {
         let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", prio], pw);
     }
     let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_ENTRY_TABLE], pw);
@@ -979,6 +1119,12 @@ AllowedIPs = 0.0.0.0/0, ::/0
         assert!(stripped.contains("AllowedIPs = 0.0.0.0/0"));
         assert!(!stripped.contains("::/0"));
         assert!(!stripped.contains("fd00::"));
+    }
+
+    #[test]
+    fn parses_host_port_cleanly() {
+        assert_eq!(parse_host_port("149.102.254.91:51820"), Ok(("149.102.254.91", "51820")));
+        assert!(parse_host_port("bad_endpoint").is_err());
     }
 
     #[test]
