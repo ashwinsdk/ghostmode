@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use egress::EgressMode;
 use init::InitConfig;
-use preflight::{run_start, run_status, run_stop, StartConfig, StopConfig};
+use preflight::{run_rotate_daemon, run_rotate_once, run_start, run_status, run_stop, StartConfig, StopConfig};
 
 #[derive(Parser)]
 #[command(name = "ghostmode", version, about = "Lightweight Tor-routed session preflight and teardown CLI")]
@@ -27,6 +27,14 @@ struct Cli {
     /// Exit WireGuard interface/config name for multihop mode
     #[arg(long, default_value = "wg1")]
     wg_exit_iface: String,
+
+    /// Pool of WireGuard configs (directory of *.conf or comma-separated names/paths) for rotation
+    #[arg(long)]
+    wg_pool: Option<String>,
+
+    /// Auto-rotate WireGuard entry config every N seconds (leak-safe, requires --wg-pool)
+    #[arg(long)]
+    rotate: Option<u64>,
 
     /// OpenVPN config path for tor-exit mode
     #[arg(long, default_value = "/etc/openvpn/client/tor-exit.ovpn")]
@@ -79,6 +87,15 @@ enum Commands {
     },
     /// Show current ghostmode status
     Status,
+    /// Rotate to the next WireGuard config in the active pool (leak-safe)
+    Rotate {
+        /// Print diagnostic progress to stderr
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Internal background rotation daemon
+    #[command(name = "_rotate-daemon", hide = true)]
+    RotateDaemon,
     /// Run idempotent first-time system initialization explicitly
     Init {
         /// Router gateway IP allowed by ufw
@@ -106,6 +123,8 @@ fn main() {
             })
         }
         Some(Commands::Status) => run_status(),
+        Some(Commands::Rotate { verbose }) => run_rotate_once(verbose || cli.verbose),
+        Some(Commands::RotateDaemon) => run_rotate_daemon(),
         Some(Commands::Init {
             gateway,
             lan_cidr,
@@ -123,6 +142,8 @@ fn main() {
             mode: cli.mode,
             wg_iface: cli.wg_iface,
             wg_exit_iface: cli.wg_exit_iface,
+            wg_pool: cli.wg_pool,
+            rotate_secs: cli.rotate,
             ovpn_config: cli.ovpn_config,
             session: cli.session,
             lan_host: cli.lan_host,

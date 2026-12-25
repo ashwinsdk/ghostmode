@@ -1,14 +1,17 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::egress::{
-    apply_multihop_mode, apply_tor_exit_mode, apply_vpn_mode, remove_multihop_mode,
-    remove_tor_exit_mode, remove_vpn_iptables, remove_vpn_mode, EgressMode,
+    apply_multihop_mode, apply_multihop_mode_from_conf, apply_tor_exit_mode, apply_vpn_mode,
+    apply_vpn_mode_from_conf, list_wg_pool_confs, remove_multihop_mode, remove_tor_exit_mode,
+    remove_vpn_iptables, remove_vpn_mode, resolve_wg_conf_path, rotate_multihop_entry_from_conf,
+    rotate_vpn_mode_from_conf, EgressMode,
 };
 use crate::init::{self, InitConfig};
 
@@ -32,6 +35,14 @@ pub struct GhostState {
     #[serde(default)]
     pub wg_exit_iface: Option<String>,
     #[serde(default)]
+    pub wg_pool: Vec<String>,
+    #[serde(default)]
+    pub wg_pool_index: usize,
+    #[serde(default)]
+    pub rotate_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub rotate_pid: Option<u32>,
+    #[serde(default)]
     pub transparent_tor: bool,
     pub tor_exit_ip: Option<String>,
     pub lan_isolated: Option<bool>,
@@ -41,6 +52,8 @@ pub struct StartConfig {
     pub mode: EgressMode,
     pub wg_iface: String,
     pub wg_exit_iface: String,
+    pub wg_pool: Option<String>,
+    pub rotate_secs: Option<u64>,
     pub ovpn_config: String,
     pub session: String,
     pub lan_host: String,
@@ -451,7 +464,31 @@ fn probe_lan_isolation(lan_host: &str) -> Option<bool> {
 }
 
 pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
+    if let Some(secs) = cfg.rotate_secs {
+        if !matches!(cfg.mode, EgressMode::Vpn | EgressMode::Multihop) {
+            return Err("--rotate is only supported with --mode vpn or --mode multihop".to_string());
+        }
+        if secs < 10 {
+            return Err("--rotate interval must be at least 10 seconds".to_string());
+        }
+        if cfg.wg_pool.is_none() {
+            return Err("--rotate requires --wg-pool (directory or comma-separated configs)".to_string());
+        }
+    }
+
     let mut cached_pw: Option<String> = None;
+    let wg_pool = if let Some(ref pool_spec) = cfg.wg_pool {
+        if !matches!(cfg.mode, EgressMode::Vpn | EgressMode::Multihop) {
+            return Err("--wg-pool is only supported with --mode vpn or --mode multihop".to_string());
+        }
+        let pool = list_wg_pool_confs(pool_spec, &mut cached_pw)?;
+        if cfg.rotate_secs.is_some() && pool.len() < 2 {
+            return Err("--rotate requires at least 2 configs in --wg-pool".to_string());
+        }
+        pool
+    } else {
+        Vec::new()
+    };
 
     if !cfg.skip_init && init::needs_init() {
         init::run_init(&cfg.init, &mut cached_pw, cfg.verbose)?;
@@ -508,16 +545,32 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
             }
         }
         EgressMode::Vpn => {
-            let ip = apply_vpn_mode(&cfg.wg_iface, &mut cached_pw, cfg.verbose)?;
+            let ip = if let Some(first_conf) = wg_pool.first() {
+                apply_vpn_mode_from_conf(&cfg.wg_iface, first_conf, &mut cached_pw, cfg.verbose)?
+            } else {
+                apply_vpn_mode(&cfg.wg_iface, &mut cached_pw, cfg.verbose)?
+            };
             (probe_lan_isolation(&cfg.lan_host), ip)
         }
         EgressMode::Multihop => {
-            let ip = apply_multihop_mode(
-                &cfg.wg_iface,
-                &cfg.wg_exit_iface,
-                &mut cached_pw,
-                cfg.verbose,
-            )?;
+            let ip = if let Some(first_conf) = wg_pool.first() {
+                let exit_conf = resolve_wg_conf_path(&cfg.wg_exit_iface);
+                apply_multihop_mode_from_conf(
+                    &cfg.wg_iface,
+                    first_conf,
+                    &cfg.wg_exit_iface,
+                    &exit_conf,
+                    &mut cached_pw,
+                    cfg.verbose,
+                )?
+            } else {
+                apply_multihop_mode(
+                    &cfg.wg_iface,
+                    &cfg.wg_exit_iface,
+                    &mut cached_pw,
+                    cfg.verbose,
+                )?
+            };
             (probe_lan_isolation(&cfg.lan_host), ip)
         }
         EgressMode::TorExit => {
@@ -531,7 +584,7 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         log_verbose(cfg.verbose, &format!("LAN isolated: {isolated}"));
     }
 
-    let state = GhostState {
+    let mut state = GhostState {
         active: true,
         session: cfg.session.clone(),
         tailscale_disabled_by_us,
@@ -539,11 +592,42 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         vpn_iface: matches!(cfg.mode, EgressMode::Vpn | EgressMode::Multihop)
             .then(|| cfg.wg_iface.clone()),
         wg_exit_iface: (cfg.mode == EgressMode::Multihop).then(|| cfg.wg_exit_iface.clone()),
+        wg_pool,
+        wg_pool_index: 0,
+        rotate_interval_secs: cfg.rotate_secs,
+        rotate_pid: None,
         transparent_tor: cfg.mode == EgressMode::Tor,
         tor_exit_ip: Some(egress_ip),
         lan_isolated,
     };
     save_state(&state)?;
+
+    if let Some(interval) = cfg.rotate_secs {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate ghostmode binary for rotation daemon: {e}"))?;
+        let log_path = state_dir().join("rotate.log");
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
+        let stderr_cfg = log_file
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+        let child = Command::new(exe)
+            .arg("_rotate-daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_cfg)
+            .spawn()
+            .map_err(|e| format!("Failed to spawn rotation daemon: {e}"))?;
+        state.rotate_pid = Some(child.id());
+        save_state(&state)?;
+        log_verbose(
+            cfg.verbose,
+            &format!("started leak-safe rotation daemon (pid {}, interval {}s)", child.id(), interval),
+        );
+    }
 
     println!("active");
     Ok(())
@@ -554,6 +638,16 @@ pub fn run_stop(cfg: &StopConfig) -> Result<(), String> {
     let state = load_state();
 
     if let Some(ref st) = state {
+        if let Some(pid) = st.rotate_pid {
+            let pid_str = pid.to_string();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            log_verbose(cfg.verbose, &format!("stopped rotation daemon (pid {pid})"));
+        }
         match st.mode {
             EgressMode::Tor => {
                 remove_tor_iptables(&mut cached_pw, cfg.verbose)?;
@@ -642,10 +736,91 @@ pub fn run_status() -> Result<(), String> {
                     .unwrap_or_else(|| "unknown".to_string())
             );
             println!("tailscale: {ts_state}");
+            if !st.wg_pool.is_empty() {
+                let current_conf = st
+                    .wg_pool
+                    .get(st.wg_pool_index)
+                    .and_then(|p| Path::new(p).file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unknown".to_string());
+                println!("wg_pool_current: {current_conf} ({}/{})", st.wg_pool_index + 1, st.wg_pool.len());
+                if let Some(secs) = st.rotate_interval_secs {
+                    println!("rotate_interval: {secs}s");
+                }
+            }
         }
         _ => {
             println!("status: inactive");
             println!("tailscale: {ts_state}");
+        }
+    }
+    Ok(())
+}
+
+pub fn run_rotate_once(verbose: bool) -> Result<(), String> {
+    let mut st = load_state().ok_or_else(|| "ghostmode is not active".to_string())?;
+    if !st.active {
+        return Err("ghostmode is not active".to_string());
+    }
+    if st.wg_pool.len() < 2 {
+        return Err("Rotation requires at least 2 configs in --wg-pool".to_string());
+    }
+    if !matches!(st.mode, EgressMode::Vpn | EgressMode::Multihop) {
+        return Err("Rotation is only supported in vpn or multihop mode".to_string());
+    }
+
+    let next_idx = (st.wg_pool_index + 1) % st.wg_pool.len();
+    let old_conf = st.wg_pool.get(st.wg_pool_index).map(String::as_str);
+    let new_conf = &st.wg_pool[next_idx];
+    let wg_iface = st.vpn_iface.as_deref().unwrap_or("wg0");
+    let mut cached_pw: Option<String> = None;
+
+    let new_ip = match st.mode {
+        EgressMode::Vpn => rotate_vpn_mode_from_conf(wg_iface, new_conf, &mut cached_pw, verbose)?,
+        EgressMode::Multihop => {
+            rotate_multihop_entry_from_conf(wg_iface, old_conf, new_conf, &mut cached_pw, verbose)?
+        }
+        _ => unreachable!(),
+    };
+
+    st.wg_pool_index = next_idx;
+    st.tor_exit_ip = Some(new_ip.clone());
+    save_state(&st)?;
+
+    let name = Path::new(new_conf)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| new_conf.clone());
+    println!("rotated: {name} ({new_ip})");
+    Ok(())
+}
+
+pub fn run_rotate_daemon() -> Result<(), String> {
+    // Allow parent run_start() to write rotate_pid into state.json
+    thread::sleep(Duration::from_secs(1));
+    let my_pid = std::process::id();
+
+    loop {
+        let Some(st) = load_state() else {
+            break;
+        };
+        if !st.active || st.rotate_pid != Some(my_pid) {
+            break;
+        }
+        let Some(interval) = st.rotate_interval_secs else {
+            break;
+        };
+
+        for _ in 0..interval {
+            thread::sleep(Duration::from_secs(1));
+            match load_state() {
+                Some(cur) if cur.active && cur.rotate_pid == Some(my_pid) => {}
+                _ => return Ok(()),
+            }
+        }
+
+        if let Err(e) = run_rotate_once(true) {
+            eprintln!("[ghostmode-rotate] rotation failed (kill-switch remains active): {e}");
         }
     }
     Ok(())
@@ -682,6 +857,10 @@ mod tests {
             mode: EgressMode::Vpn,
             vpn_iface: Some("wg0".to_string()),
             wg_exit_iface: None,
+            wg_pool: Vec::new(),
+            wg_pool_index: 0,
+            rotate_interval_secs: None,
+            rotate_pid: None,
             transparent_tor: false,
             tor_exit_ip: Some("185.220.101.5".to_string()),
             lan_isolated: Some(true),

@@ -545,21 +545,97 @@ pub fn query_public_ipv4() -> Result<String, String> {
     Ok(ip)
 }
 
+pub fn resolve_wg_conf_path(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.ends_with(".conf") || trimmed.contains('/') {
+        trimmed.to_string()
+    } else {
+        format!("/etc/wireguard/{trimmed}.conf")
+    }
+}
+
+fn sudo_dir_exists(path: &str, pw: &mut Option<String>) -> bool {
+    run_sudo_quiet(&["test", "-d", path], pw).unwrap_or(1) == 0
+}
+
+pub fn list_wg_pool_confs(pool_spec: &str, pw: &mut Option<String>) -> Result<Vec<String>, String> {
+    let trimmed = pool_spec.trim();
+    if trimmed.is_empty() {
+        return Err("WireGuard pool specification is empty".to_string());
+    }
+
+    if trimmed.contains(',') {
+        let mut paths = Vec::new();
+        for item in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = resolve_wg_conf_path(item);
+            if !sudo_file_exists(&p, pw) {
+                return Err(format!("Pool config not found: {p}"));
+            }
+            paths.push(p);
+        }
+        if paths.is_empty() {
+            return Err("No configs found in --wg-pool list".to_string());
+        }
+        return Ok(paths);
+    }
+
+    if std::path::Path::new(trimmed).is_dir() || sudo_dir_exists(trimmed, pw) {
+        let mut cmd = Command::new("sudo");
+        if pw.is_none() {
+            cmd.arg("-n");
+        }
+        let out = cmd
+            .args(["find", trimmed, "-maxdepth", "1", "-type", "f", "-name", "*.conf"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to list pool directory {trimmed}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Failed to list pool directory {trimmed}"));
+        }
+        let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("No *.conf files found in {trimmed}"));
+        }
+        return Ok(paths);
+    }
+
+    let single = resolve_wg_conf_path(trimmed);
+    if !sudo_file_exists(&single, pw) {
+        return Err(format!("Pool config not found: {single}"));
+    }
+    Ok(vec![single])
+}
+
 pub fn apply_vpn_mode(
     wg_iface: &str,
     pw: &mut Option<String>,
     verbose: bool,
 ) -> Result<String, String> {
-    let conf_path = format!("/etc/wireguard/{wg_iface}.conf");
-    if !sudo_file_exists(&conf_path, pw) {
+    let conf_path = resolve_wg_conf_path(wg_iface);
+    apply_vpn_mode_from_conf(wg_iface, &conf_path, pw, verbose)
+}
+
+pub fn apply_vpn_mode_from_conf(
+    wg_iface: &str,
+    conf_path: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    if !sudo_file_exists(conf_path, pw) {
         return Err(format!(
             "WireGuard config not found at {conf_path}; place your .conf there first"
         ));
     }
-    let raw = sudo_read_file(&conf_path, pw)?;
+    let raw = sudo_read_file(conf_path, pw)?;
     let wg_cfg = parse_wg_config(&raw)?;
 
-    wg_quick_up_safe(wg_iface, &raw, false, pw)?;
+    wg_quick_up_safe(wg_iface, &raw, true, pw)?;
 
     let fwmark = read_wg_fwmark(wg_iface, pw);
     let dns = wg_cfg.ipv4_dns();
@@ -570,12 +646,35 @@ pub fn apply_vpn_mode(
         return Err(e);
     }
 
-    log_verbose(verbose, &format!("WireGuard {wg_iface} up; verifying egress IP"));
+    log_verbose(verbose, &format!("WireGuard {wg_iface} ({conf_path}) up; verifying egress IP"));
     let res = query_public_ipv4();
     if res.is_err() {
         let _ = remove_vpn_mode(wg_iface, pw, false);
     }
     res
+}
+
+pub fn rotate_vpn_mode_from_conf(
+    wg_iface: &str,
+    new_conf_path: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    if !sudo_file_exists(new_conf_path, pw) {
+        return Err(format!("Next WireGuard config not found at {new_conf_path}"));
+    }
+    let raw = sudo_read_file(new_conf_path, pw)?;
+    let wg_cfg = parse_wg_config(&raw)?;
+
+    // Keep GHOSTMODE_VPN_OUT kill-switch active while swapping the tunnel interface
+    wg_quick_down_safe(wg_iface, pw);
+    wg_quick_up_safe(wg_iface, &raw, true, pw)?;
+
+    let dns = wg_cfg.ipv4_dns();
+    pin_resolvectl_dns(wg_iface, &dns, pw);
+
+    log_verbose(verbose, &format!("rotated WireGuard {wg_iface} -> {new_conf_path}; verifying egress IP"));
+    query_public_ipv4()
 }
 
 pub fn remove_vpn_mode(
@@ -597,17 +696,28 @@ pub fn apply_multihop_mode(
     pw: &mut Option<String>,
     verbose: bool,
 ) -> Result<String, String> {
-    let entry_path = format!("/etc/wireguard/{wg_entry}.conf");
-    let exit_path = format!("/etc/wireguard/{wg_exit}.conf");
-    if !sudo_file_exists(&entry_path, pw) || !sudo_file_exists(&exit_path, pw) {
+    let entry_path = resolve_wg_conf_path(wg_entry);
+    let exit_path = resolve_wg_conf_path(wg_exit);
+    apply_multihop_mode_from_conf(wg_entry, &entry_path, wg_exit, &exit_path, pw, verbose)
+}
+
+pub fn apply_multihop_mode_from_conf(
+    wg_entry: &str,
+    entry_path: &str,
+    wg_exit: &str,
+    exit_path: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    if !sudo_file_exists(entry_path, pw) || !sudo_file_exists(exit_path, pw) {
         return Err(format!(
             "Multihop requires both {entry_path} (entry) and {exit_path} (exit)"
         ));
     }
 
-    let entry_raw = sudo_read_file(&entry_path, pw)?;
+    let entry_raw = sudo_read_file(entry_path, pw)?;
     let entry_cfg = parse_wg_config(&entry_raw)?;
-    let exit_raw = sudo_read_file(&exit_path, pw)?;
+    let exit_raw = sudo_read_file(exit_path, pw)?;
     let exit_cfg = parse_wg_config(&exit_raw)?;
     let exit_addr = exit_cfg
         .ipv4_address()
@@ -956,6 +1066,127 @@ pub fn remove_multihop_mode(
     Ok(())
 }
 
+pub fn rotate_multihop_entry_from_conf(
+    wg_entry: &str,
+    old_entry_path: Option<&str>,
+    new_entry_path: &str,
+    pw: &mut Option<String>,
+    verbose: bool,
+) -> Result<String, String> {
+    if !sudo_file_exists(new_entry_path, pw) {
+        return Err(format!("Next entry config not found: {new_entry_path}"));
+    }
+    let new_raw = sudo_read_file(new_entry_path, pw)?;
+    let new_cfg = parse_wg_config(&new_raw)?;
+    let (new_host, new_port_str) = parse_host_port(&new_cfg.endpoint)?;
+    let new_port = new_port_str.to_string();
+    let new_ip = if new_host.parse::<std::net::Ipv4Addr>().is_ok() {
+        new_host.to_string()
+    } else {
+        // Resolve inside active multihop tunnel so no DNS query leaks to LAN
+        resolve_host_via_dns(new_host, "1.1.1.1")?
+    };
+
+    let old_endpoint: Option<(String, String)> = old_entry_path.and_then(|p| {
+        let raw = sudo_read_file(p, pw).ok()?;
+        let cfg = parse_wg_config(&raw).ok()?;
+        let (h, pt) = parse_host_port(&cfg.endpoint).ok()?;
+        let ip = if h.parse::<std::net::Ipv4Addr>().is_ok() {
+            h.to_string()
+        } else {
+            return None;
+        };
+        Some((ip, pt.to_string()))
+    });
+
+    let endpoint_changed = match &old_endpoint {
+        Some((old_ip, old_port)) => old_ip != &new_ip || old_port != &new_port,
+        None => true,
+    };
+
+    // 1. Insert new entry endpoint ACCEPT before the final REJECT (kill-switch stays active)
+    if endpoint_changed {
+        run_sudo_ok(
+            &[
+                "iptables",
+                "-I",
+                "GHOSTMODE_VPN_OUT",
+                "4",
+                "-d",
+                &new_ip,
+                "-p",
+                "udp",
+                "--dport",
+                &new_port,
+                "-j",
+                "ACCEPT",
+            ],
+            pw,
+        )?;
+    }
+
+    // 2. Swap wg_entry interface while GHOSTMODE_VPN_OUT REJECT blocks all non-tunnel traffic
+    wg_quick_down_safe(wg_entry, pw);
+    let entry_no_table = inject_wg_table_off(&new_raw);
+    wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
+
+    // 3. Re-attach entry routing table & update priority 88 host route
+    run_sudo_ok(
+        &[
+            "ip",
+            "route",
+            "replace",
+            "default",
+            "dev",
+            wg_entry,
+            "table",
+            MULTIHOP_ENTRY_TABLE,
+        ],
+        pw,
+    )?;
+    if endpoint_changed {
+        let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", "88"], pw);
+        run_sudo_ok(
+            &[
+                "ip",
+                "rule",
+                "add",
+                "to",
+                &format!("{new_ip}/32"),
+                "lookup",
+                "main",
+                "priority",
+                "88",
+            ],
+            pw,
+        )?;
+        if let Some((old_ip, old_port)) = old_endpoint {
+            let _ = run_sudo_quiet(
+                &[
+                    "iptables",
+                    "-D",
+                    "GHOSTMODE_VPN_OUT",
+                    "-d",
+                    &old_ip,
+                    "-p",
+                    "udp",
+                    "--dport",
+                    &old_port,
+                    "-j",
+                    "ACCEPT",
+                ],
+                pw,
+            );
+        }
+    }
+
+    log_verbose(
+        verbose,
+        &format!("rotated multihop entry {wg_entry} -> {new_entry_path}; verifying egress IP"),
+    );
+    query_public_ipv4()
+}
+
 pub fn apply_tor_exit_mode(
     ovpn_config: &str,
     pw: &mut Option<String>,
@@ -1133,5 +1364,15 @@ AllowedIPs = 0.0.0.0/0, ::/0
         assert!(rules.iter().any(|r| r.contains(&"tun0".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"123".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+
+    #[test]
+    fn resolves_wg_conf_paths_from_names_or_paths() {
+        assert_eq!(resolve_wg_conf_path("wg0"), "/etc/wireguard/wg0.conf");
+        assert_eq!(resolve_wg_conf_path("002-US-FREE-148.conf"), "002-US-FREE-148.conf");
+        assert_eq!(
+            resolve_wg_conf_path("/etc/wireguard/pool/us.conf"),
+            "/etc/wireguard/pool/us.conf"
+        );
     }
 }
