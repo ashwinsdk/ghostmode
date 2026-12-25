@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::ToSocketAddrs;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -66,7 +67,7 @@ impl WgConfig {
             .collect()
     }
 
-    pub fn to_wg_setconf(&self) -> String {
+    pub fn to_wg_setconf_with_endpoint(&self, endpoint: &str) -> String {
         let mut out = format!(
             "[Interface]\nPrivateKey = {}\n\n[Peer]\nPublicKey = {}\n",
             self.private_key, self.public_key
@@ -76,7 +77,7 @@ impl WgConfig {
         }
         out.push_str(&format!(
             "Endpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = 25\n",
-            self.endpoint,
+            endpoint,
             if self.allowed_ips.is_empty() {
                 "0.0.0.0/0"
             } else {
@@ -85,6 +86,18 @@ impl WgConfig {
         ));
         out
     }
+}
+
+fn resolve_endpoint_ipv4(endpoint: &str) -> Result<String, String> {
+    let addrs = endpoint
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve WireGuard endpoint '{endpoint}': {e}"))?;
+    for addr in addrs {
+        if addr.is_ipv4() {
+            return Ok(addr.to_string());
+        }
+    }
+    Err(format!("No IPv4 address found for endpoint '{endpoint}'"))
 }
 
 pub fn parse_wg_config(raw: &str) -> Result<WgConfig, String> {
@@ -485,6 +498,8 @@ pub fn apply_multihop_mode(
     wg_quick_up_safe(wg_entry, &entry_raw, pw)?;
     let fwmark = read_wg_fwmark(wg_entry, pw);
 
+    let exit_endpoint_v4 = resolve_endpoint_ipv4(&exit_cfg.endpoint)?;
+
     let setup_res = (|| -> Result<String, String> {
         run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
         run_sudo(
@@ -528,7 +543,7 @@ pub fn apply_multihop_mode(
         run_sudo(&["ip", "link", "set", wg_exit, "netns", MULTIHOP_NETNS], pw)?;
         run_sudo_with_stdin(
             &["ip", "netns", "exec", MULTIHOP_NETNS, "wg", "setconf", wg_exit, "/dev/stdin"],
-            &exit_cfg.to_wg_setconf(),
+            &exit_cfg.to_wg_setconf_with_endpoint(&exit_endpoint_v4),
             pw,
         )?;
         run_sudo(
@@ -771,7 +786,7 @@ AllowedIPs = 0.0.0.0/0, ::/0
         let cfg = parse_wg_config(raw).expect("parse wg");
         assert_eq!(cfg.ipv4_address(), Some("10.2.0.2/32"));
         assert_eq!(cfg.ipv4_dns(), vec!["10.2.0.1"]);
-        let setconf = cfg.to_wg_setconf();
+        let setconf = cfg.to_wg_setconf_with_endpoint(&cfg.endpoint);
         assert!(setconf.contains("PrivateKey = PRIVKEY123"));
         assert!(!setconf.contains("DNS ="));
         assert!(!setconf.contains("Address ="));
