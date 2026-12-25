@@ -647,6 +647,7 @@ pub fn apply_multihop_mode(
         )?;
 
         let dns = exit_cfg.ipv4_dns();
+        revert_resolvectl_dns(wg_entry, pw);
         pin_resolvectl_dns("veth_host", &dns, pw);
         apply_vpn_iptables("veth_host", fwmark.as_deref(), None, pw)?;
 
