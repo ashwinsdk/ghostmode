@@ -14,6 +14,7 @@ use crate::preflight::{
 };
 
 const MULTIHOP_NETNS: &str = "ghost_exit";
+const MULTIHOP_ENTRY_TABLE: &str = "51820";
 const MULTIHOP_TABLE: &str = "51821";
 const OPENVPN_PID_FILE: &str = "/run/ghostmode-openvpn.pid";
 const OPENVPN_LOG_FILE: &str = "/run/ghostmode-openvpn.log";
@@ -167,6 +168,7 @@ pub fn build_vpn_filter_rules(
     iface: &str,
     fwmark: Option<&str>,
     allow_tor_uid: Option<&str>,
+    allow_udp_endpoint: Option<(&str, &str)>,
 ) -> Vec<Vec<String>> {
     let mut rules = vec![
         vec![
@@ -225,6 +227,25 @@ pub fn build_vpn_filter_rules(
                 "owner",
                 "--uid-owner",
                 uid,
+                "-j",
+                "ACCEPT",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+    }
+    if let Some((ip, port)) = allow_udp_endpoint {
+        rules.push(
+            vec![
+                "-A",
+                "GHOSTMODE_VPN_OUT",
+                "-d",
+                ip,
+                "-p",
+                "udp",
+                "--dport",
+                port,
                 "-j",
                 "ACCEPT",
             ]
@@ -293,13 +314,14 @@ fn apply_vpn_iptables(
     iface: &str,
     fwmark: Option<&str>,
     allow_tor_uid: Option<&str>,
+    allow_udp_endpoint: Option<(&str, &str)>,
     pw: &mut Option<String>,
 ) -> Result<(), String> {
     let _ = remove_tor_iptables(pw, false);
     remove_vpn_iptables(pw);
 
     run_iptables_cmd(&["-N", "GHOSTMODE_VPN_OUT"], pw)?;
-    for rule in build_vpn_filter_rules(iface, fwmark, allow_tor_uid) {
+    for rule in build_vpn_filter_rules(iface, fwmark, allow_tor_uid, allow_udp_endpoint) {
         let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
         run_iptables_cmd(&refs, pw)?;
     }
@@ -369,12 +391,40 @@ pub fn strip_ipv6_from_wg_conf(raw: &str) -> String {
     out.join("\n") + "\n"
 }
 
-fn wg_quick_up_safe(wg_iface: &str, raw_conf: &str, pw: &mut Option<String>) -> Result<(), String> {
+pub fn inject_wg_table_off(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut inserted = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, _)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("table") {
+                continue;
+            }
+        }
+        out.push(line.to_string());
+        if trimmed.eq_ignore_ascii_case("[interface]") && !inserted {
+            out.push("Table = off".to_string());
+            inserted = true;
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+fn wg_quick_up_safe(
+    wg_iface: &str,
+    raw_conf: &str,
+    force_run_conf: bool,
+    pw: &mut Option<String>,
+) -> Result<(), String> {
     let ipv6_disabled = fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
         .map(|s| s.trim() == "1")
         .unwrap_or(false);
-    let conf_arg = if ipv6_disabled {
-        let sanitized = strip_ipv6_from_wg_conf(raw_conf);
+    let conf_arg = if ipv6_disabled || force_run_conf {
+        let sanitized = if ipv6_disabled {
+            strip_ipv6_from_wg_conf(raw_conf)
+        } else {
+            raw_conf.to_string()
+        };
         let run_conf = format!("{WG_RUN_DIR}/{wg_iface}.conf");
         run_sudo(&["mkdir", "-p", WG_RUN_DIR], pw)?;
         run_sudo_with_stdin(&["tee", &run_conf], &sanitized, pw)?;
@@ -440,13 +490,13 @@ pub fn apply_vpn_mode(
     let raw = sudo_read_file(&conf_path, pw)?;
     let wg_cfg = parse_wg_config(&raw)?;
 
-    wg_quick_up_safe(wg_iface, &raw, pw)?;
+    wg_quick_up_safe(wg_iface, &raw, false, pw)?;
 
     let fwmark = read_wg_fwmark(wg_iface, pw);
     let dns = wg_cfg.ipv4_dns();
     pin_resolvectl_dns(wg_iface, &dns, pw);
 
-    if let Err(e) = apply_vpn_iptables(wg_iface, fwmark.as_deref(), None, pw) {
+    if let Err(e) = apply_vpn_iptables(wg_iface, fwmark.as_deref(), None, None, pw) {
         let _ = remove_vpn_mode(wg_iface, pw, false);
         return Err(e);
     }
@@ -487,6 +537,7 @@ pub fn apply_multihop_mode(
     }
 
     let entry_raw = sudo_read_file(&entry_path, pw)?;
+    let entry_cfg = parse_wg_config(&entry_raw)?;
     let exit_raw = sudo_read_file(&exit_path, pw)?;
     let exit_cfg = parse_wg_config(&exit_raw)?;
     let exit_addr = exit_cfg
@@ -495,15 +546,22 @@ pub fn apply_multihop_mode(
 
     let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
 
-    wg_quick_up_safe(wg_entry, &entry_raw, pw)?;
-    let fwmark = read_wg_fwmark(wg_entry, pw);
+    let entry_endpoint_v4 = resolve_endpoint_ipv4(&entry_cfg.endpoint)?;
+    let (entry_ip, entry_port) = entry_endpoint_v4
+        .rsplit_once(':')
+        .ok_or_else(|| format!("Invalid entry endpoint '{entry_endpoint_v4}'"))?;
+    let entry_ip = entry_ip.to_string();
+    let entry_port = entry_port.to_string();
 
     let exit_endpoint_v4 = resolve_endpoint_ipv4(&exit_cfg.endpoint)?;
     let exit_ip = exit_endpoint_v4
-        .split(':')
-        .next()
+        .rsplit_once(':')
+        .map(|(ip, _)| ip)
         .unwrap_or(&exit_endpoint_v4)
         .to_string();
+
+    let entry_no_table = inject_wg_table_off(&entry_raw);
+    wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
 
     let setup_res = (|| -> Result<String, String> {
         run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
@@ -623,6 +681,19 @@ pub fn apply_multihop_mode(
                 "route",
                 "replace",
                 "default",
+                "dev",
+                wg_entry,
+                "table",
+                MULTIHOP_ENTRY_TABLE,
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "route",
+                "replace",
+                "default",
                 "via",
                 "10.200.0.2",
                 "dev",
@@ -638,9 +709,23 @@ pub fn apply_multihop_mode(
                 "rule",
                 "add",
                 "to",
+                &format!("{entry_ip}/32"),
+                "lookup",
+                "main",
+                "priority",
+                "88",
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "rule",
+                "add",
+                "to",
                 &format!("{exit_ip}/32"),
                 "lookup",
-                "51820",
+                MULTIHOP_ENTRY_TABLE,
                 "priority",
                 "89",
             ],
@@ -654,21 +739,14 @@ pub fn apply_multihop_mode(
             &["ip", "rule", "add", "to", "100.64.0.0/10", "lookup", "main", "priority", "91"],
             pw,
         )?;
-        if let Some(ref mark) = fwmark {
-            run_sudo(
-                &["ip", "rule", "add", "fwmark", mark, "lookup", "main", "priority", "92"],
-                pw,
-            )?;
-        }
         run_sudo(
             &["ip", "rule", "add", "lookup", MULTIHOP_TABLE, "priority", "100"],
             pw,
         )?;
 
         let dns = exit_cfg.ipv4_dns();
-        revert_resolvectl_dns(wg_entry, pw);
         pin_resolvectl_dns("veth_host", &dns, pw);
-        apply_vpn_iptables("veth_host", fwmark.as_deref(), None, pw)?;
+        apply_vpn_iptables("veth_host", None, None, Some((&entry_ip, &entry_port)), pw)?;
 
         log_verbose(verbose, "2-hop WireGuard multihop active; verifying egress IP");
         query_public_ipv4()
@@ -689,9 +767,10 @@ pub fn remove_multihop_mode(
     remove_vpn_iptables(pw);
     let _ = remove_tor_iptables(pw, false);
     revert_resolvectl_dns("veth_host", pw);
-    for prio in ["89", "90", "91", "92", "100"] {
+    for prio in ["88", "89", "90", "91", "92", "100"] {
         let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", prio], pw);
     }
+    let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_ENTRY_TABLE], pw);
     let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_TABLE], pw);
     let _ = run_sudo_quiet(&["ip", "link", "del", "veth_host"], pw);
     let _ = run_sudo_quiet(&["ip", "netns", "del", MULTIHOP_NETNS], pw);
@@ -749,6 +828,19 @@ pub fn apply_tor_exit_mode(
             tun_ready = true;
             break;
         }
+        if let Ok(log_txt) = sudo_read_file(OPENVPN_LOG_FILE, pw) {
+            if log_txt.contains("AUTH_FAILED") {
+                let _ = remove_tor_exit_mode(pw, false);
+                return Err(
+                    "OpenVPN rejected session (AUTH_FAILED - provider blocks Tor exits or rejected credentials)"
+                        .into(),
+                );
+            }
+            if log_txt.contains("SIGTERM[") {
+                let _ = remove_tor_exit_mode(pw, false);
+                return Err("OpenVPN exited before tun0 came up (see /run/ghostmode-openvpn.log)".into());
+            }
+        }
         thread::sleep(Duration::from_secs(1));
     }
     if !tun_ready {
@@ -758,7 +850,7 @@ pub fn apply_tor_exit_mode(
 
     pin_resolvectl_dns("tun0", &["1.1.1.1", "9.9.9.9"], pw);
 
-    if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), pw) {
+    if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), None, pw) {
         let _ = remove_tor_exit_mode(pw, false);
         return Err(e);
     }
@@ -814,10 +906,18 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
     #[test]
     fn builds_vpn_filter_rules_with_fwmark_and_reject() {
-        let rules = build_vpn_filter_rules("wg0", Some("0xca6c"), None);
+        let rules = build_vpn_filter_rules("wg0", Some("0xca6c"), None, None);
         assert!(rules.iter().any(|r| r.contains(&"wg0".to_string()) && r.contains(&"ACCEPT".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"0xca6c".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+
+    #[test]
+    fn injects_table_off_into_wg_interface() {
+        let raw = "[Interface]\nPrivateKey = ABC\nTable = auto\n[Peer]\nPublicKey = DEF\n";
+        let out = inject_wg_table_off(raw);
+        assert!(out.contains("Table = off"));
+        assert!(!out.contains("Table = auto"));
     }
 
     #[test]
@@ -833,7 +933,7 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
     #[test]
     fn builds_tor_exit_filter_rules_with_tor_uid() {
-        let rules = build_vpn_filter_rules("tun0", None, Some("123"));
+        let rules = build_vpn_filter_rules("tun0", None, Some("123"), None);
         assert!(rules.iter().any(|r| r.contains(&"tun0".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"123".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
