@@ -397,7 +397,8 @@ pub fn inject_wg_table_off(raw: &str) -> String {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some((k, _)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("table") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("table") || key.eq_ignore_ascii_case("dns") {
                 continue;
             }
         }
@@ -564,6 +565,47 @@ pub fn apply_multihop_mode(
     wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
 
     let setup_res = (|| -> Result<String, String> {
+        run_sudo(
+            &[
+                "ip",
+                "route",
+                "replace",
+                "default",
+                "dev",
+                wg_entry,
+                "table",
+                MULTIHOP_ENTRY_TABLE,
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "rule",
+                "add",
+                "to",
+                &format!("{entry_ip}/32"),
+                "lookup",
+                "main",
+                "priority",
+                "88",
+            ],
+            pw,
+        )?;
+        run_sudo(
+            &[
+                "ip",
+                "rule",
+                "add",
+                "to",
+                &format!("{exit_ip}/32"),
+                "lookup",
+                MULTIHOP_ENTRY_TABLE,
+                "priority",
+                "89",
+            ],
+            pw,
+        )?;
         run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
         run_sudo(
             &[
@@ -681,53 +723,12 @@ pub fn apply_multihop_mode(
                 "route",
                 "replace",
                 "default",
-                "dev",
-                wg_entry,
-                "table",
-                MULTIHOP_ENTRY_TABLE,
-            ],
-            pw,
-        )?;
-        run_sudo(
-            &[
-                "ip",
-                "route",
-                "replace",
-                "default",
                 "via",
                 "10.200.0.2",
                 "dev",
                 "veth_host",
                 "table",
                 MULTIHOP_TABLE,
-            ],
-            pw,
-        )?;
-        run_sudo(
-            &[
-                "ip",
-                "rule",
-                "add",
-                "to",
-                &format!("{entry_ip}/32"),
-                "lookup",
-                "main",
-                "priority",
-                "88",
-            ],
-            pw,
-        )?;
-        run_sudo(
-            &[
-                "ip",
-                "rule",
-                "add",
-                "to",
-                &format!("{exit_ip}/32"),
-                "lookup",
-                MULTIHOP_ENTRY_TABLE,
-                "priority",
-                "89",
             ],
             pw,
         )?;
