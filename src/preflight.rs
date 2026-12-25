@@ -828,8 +828,21 @@ pub fn run_rotate_once(verbose: bool) -> Result<(), String> {
         }
     }
 
-    let (next_idx, new_ip) =
-        chosen.ok_or_else(|| format!("All rotation candidates failed (last error: {last_err})"))?;
+    let (next_idx, new_ip) = match chosen {
+        Some(pair) => pair,
+        None => {
+            if let Some(prev) = old_conf {
+                let _ = match st.mode {
+                    EgressMode::Vpn => rotate_vpn_mode_from_conf(wg_iface, prev, &mut cached_pw, verbose),
+                    EgressMode::Multihop => {
+                        rotate_multihop_entry_from_conf(wg_iface, None, prev, &mut cached_pw, verbose)
+                    }
+                    _ => Ok(String::new()),
+                };
+            }
+            return Err(format!("All rotation candidates failed (last error: {last_err})"));
+        }
+    };
     let new_conf = &st.wg_pool[next_idx];
 
     st.wg_pool_index = next_idx;

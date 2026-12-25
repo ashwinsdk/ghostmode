@@ -745,6 +745,7 @@ pub fn apply_multihop_mode_from_conf(
         let _ = remove_multihop_mode(wg_entry, wg_exit, pw, false);
         return Err(e);
     }
+    let _ = run_sudo_quiet(&["ip", "link", "set", "dev", wg_entry, "mtu", "1420"], pw);
 
     let setup_res = (|| -> Result<String, String> {
         run_sudo_ok(
@@ -1129,6 +1130,8 @@ pub fn rotate_multihop_entry_from_conf(
     wg_quick_down_safe(wg_entry, pw);
     let entry_no_table = inject_wg_table_off(&new_raw);
     wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
+    // Pin entry MTU to 1420 so wg-quick doesn't inherit veth_host's 1280 MTU (-80 = 1200)
+    run_sudo_ok(&["ip", "link", "set", "dev", wg_entry, "mtu", "1420"], pw)?;
 
     // 3. Re-attach entry routing table & update priority 88 host route
     run_sudo_ok(
