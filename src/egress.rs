@@ -169,6 +169,7 @@ pub fn build_vpn_filter_rules(
     fwmark: Option<&str>,
     allow_tor_uid: Option<&str>,
     allow_udp_endpoint: Option<(&str, &str)>,
+    allow_inner_wg: Option<(&str, &str, &str)>,
 ) -> Vec<Vec<String>> {
     let mut rules = vec![
         vec![
@@ -254,6 +255,27 @@ pub fn build_vpn_filter_rules(
             .collect(),
         );
     }
+    if let Some((outer_iface, inner_ip, inner_port)) = allow_inner_wg {
+        rules.push(
+            vec![
+                "-A",
+                "GHOSTMODE_VPN_OUT",
+                "-o",
+                outer_iface,
+                "-d",
+                inner_ip,
+                "-p",
+                "udp",
+                "--dport",
+                inner_port,
+                "-j",
+                "ACCEPT",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+    }
     rules.push(
         vec!["-A", "GHOSTMODE_VPN_OUT", "-o", "tailscale0", "-j", "ACCEPT"]
             .into_iter()
@@ -315,13 +337,20 @@ fn apply_vpn_iptables(
     fwmark: Option<&str>,
     allow_tor_uid: Option<&str>,
     allow_udp_endpoint: Option<(&str, &str)>,
+    allow_inner_wg: Option<(&str, &str, &str)>,
     pw: &mut Option<String>,
 ) -> Result<(), String> {
     let _ = remove_tor_iptables(pw, false);
     remove_vpn_iptables(pw);
 
     run_iptables_cmd(&["-N", "GHOSTMODE_VPN_OUT"], pw)?;
-    for rule in build_vpn_filter_rules(iface, fwmark, allow_tor_uid, allow_udp_endpoint) {
+    for rule in build_vpn_filter_rules(
+        iface,
+        fwmark,
+        allow_tor_uid,
+        allow_udp_endpoint,
+        allow_inner_wg,
+    ) {
         let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
         run_iptables_cmd(&refs, pw)?;
     }
@@ -497,7 +526,7 @@ pub fn apply_vpn_mode(
     let dns = wg_cfg.ipv4_dns();
     pin_resolvectl_dns(wg_iface, &dns, pw);
 
-    if let Err(e) = apply_vpn_iptables(wg_iface, fwmark.as_deref(), None, None, pw) {
+    if let Err(e) = apply_vpn_iptables(wg_iface, fwmark.as_deref(), None, None, None, pw) {
         let _ = remove_vpn_mode(wg_iface, pw, false);
         return Err(e);
     }
@@ -555,11 +584,11 @@ pub fn apply_multihop_mode(
     let entry_port = entry_port.to_string();
 
     let exit_endpoint_v4 = resolve_endpoint_ipv4(&exit_cfg.endpoint)?;
-    let exit_ip = exit_endpoint_v4
+    let (exit_ip, exit_port) = exit_endpoint_v4
         .rsplit_once(':')
-        .map(|(ip, _)| ip)
-        .unwrap_or(&exit_endpoint_v4)
-        .to_string();
+        .ok_or_else(|| format!("Invalid exit endpoint '{exit_endpoint_v4}'"))?;
+    let exit_ip = exit_ip.to_string();
+    let exit_port = exit_port.to_string();
 
     let entry_no_table = inject_wg_table_off(&entry_raw);
     wg_quick_up_safe(wg_entry, &entry_no_table, true, pw)?;
@@ -747,7 +776,14 @@ pub fn apply_multihop_mode(
 
         let dns = exit_cfg.ipv4_dns();
         pin_resolvectl_dns("veth_host", &dns, pw);
-        apply_vpn_iptables("veth_host", None, None, Some((&entry_ip, &entry_port)), pw)?;
+        apply_vpn_iptables(
+            "veth_host",
+            None,
+            None,
+            Some((&entry_ip, &entry_port)),
+            Some((wg_entry, &exit_ip, &exit_port)),
+            pw,
+        )?;
 
         log_verbose(verbose, "2-hop WireGuard multihop active; verifying egress IP");
         query_public_ipv4()
@@ -851,7 +887,7 @@ pub fn apply_tor_exit_mode(
 
     pin_resolvectl_dns("tun0", &["1.1.1.1", "9.9.9.9"], pw);
 
-    if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), None, pw) {
+    if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), None, None, pw) {
         let _ = remove_tor_exit_mode(pw, false);
         return Err(e);
     }
@@ -907,9 +943,22 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
     #[test]
     fn builds_vpn_filter_rules_with_fwmark_and_reject() {
-        let rules = build_vpn_filter_rules("wg0", Some("0xca6c"), None, None);
+        let rules = build_vpn_filter_rules("wg0", Some("0xca6c"), None, None, None);
         assert!(rules.iter().any(|r| r.contains(&"wg0".to_string()) && r.contains(&"ACCEPT".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"0xca6c".to_string())));
+        assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
+    }
+
+    #[test]
+    fn builds_multihop_filter_rules_allowing_inner_wg_via_entry() {
+        let rules = build_vpn_filter_rules(
+            "veth_host",
+            None,
+            None,
+            Some(("149.102.254.91", "51820")),
+            Some(("wg0", "162.159.192.1", "2408")),
+        );
+        assert!(rules.iter().any(|r| r.contains(&"wg0".to_string()) && r.contains(&"162.159.192.1".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
     }
 
@@ -934,7 +983,7 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
     #[test]
     fn builds_tor_exit_filter_rules_with_tor_uid() {
-        let rules = build_vpn_filter_rules("tun0", None, Some("123"), None);
+        let rules = build_vpn_filter_rules("tun0", None, Some("123"), None, None);
         assert!(rules.iter().any(|r| r.contains(&"tun0".to_string())));
         assert!(rules.iter().any(|r| r.contains(&"123".to_string())));
         assert_eq!(rules.last().unwrap().last().unwrap(), "REJECT");
