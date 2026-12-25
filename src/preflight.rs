@@ -511,6 +511,7 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
         }
     }
 
+    let mut active_pool_index: usize = 0;
     let (lan_isolated, egress_ip) = match cfg.mode {
         EgressMode::Tor => {
             apply_tor_iptables(&mut cached_pw, cfg.verbose)?;
@@ -545,24 +546,54 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
             }
         }
         EgressMode::Vpn => {
-            let ip = if let Some(first_conf) = wg_pool.first() {
-                apply_vpn_mode_from_conf(&cfg.wg_iface, first_conf, &mut cached_pw, cfg.verbose)?
+            let ip = if !wg_pool.is_empty() {
+                let mut last_err = String::new();
+                let mut found = None;
+                for (idx, conf_path) in wg_pool.iter().enumerate() {
+                    match apply_vpn_mode_from_conf(&cfg.wg_iface, conf_path, &mut cached_pw, cfg.verbose) {
+                        Ok(ip) => {
+                            active_pool_index = idx;
+                            found = Some(ip);
+                            break;
+                        }
+                        Err(e) => {
+                            log_verbose(cfg.verbose, &format!("pool config {conf_path} failed ({e}); trying next"));
+                            last_err = e;
+                        }
+                    }
+                }
+                found.ok_or_else(|| format!("All configs in --wg-pool failed (last error: {last_err})"))?
             } else {
                 apply_vpn_mode(&cfg.wg_iface, &mut cached_pw, cfg.verbose)?
             };
             (probe_lan_isolation(&cfg.lan_host), ip)
         }
         EgressMode::Multihop => {
-            let ip = if let Some(first_conf) = wg_pool.first() {
+            let ip = if !wg_pool.is_empty() {
                 let exit_conf = resolve_wg_conf_path(&cfg.wg_exit_iface);
-                apply_multihop_mode_from_conf(
-                    &cfg.wg_iface,
-                    first_conf,
-                    &cfg.wg_exit_iface,
-                    &exit_conf,
-                    &mut cached_pw,
-                    cfg.verbose,
-                )?
+                let mut last_err = String::new();
+                let mut found = None;
+                for (idx, conf_path) in wg_pool.iter().enumerate() {
+                    match apply_multihop_mode_from_conf(
+                        &cfg.wg_iface,
+                        conf_path,
+                        &cfg.wg_exit_iface,
+                        &exit_conf,
+                        &mut cached_pw,
+                        cfg.verbose,
+                    ) {
+                        Ok(ip) => {
+                            active_pool_index = idx;
+                            found = Some(ip);
+                            break;
+                        }
+                        Err(e) => {
+                            log_verbose(cfg.verbose, &format!("pool config {conf_path} failed ({e}); trying next"));
+                            last_err = e;
+                        }
+                    }
+                }
+                found.ok_or_else(|| format!("All configs in --wg-pool failed (last error: {last_err})"))?
             } else {
                 apply_multihop_mode(
                     &cfg.wg_iface,
@@ -593,7 +624,7 @@ pub fn run_start(cfg: &StartConfig) -> Result<(), String> {
             .then(|| cfg.wg_iface.clone()),
         wg_exit_iface: (cfg.mode == EgressMode::Multihop).then(|| cfg.wg_exit_iface.clone()),
         wg_pool,
-        wg_pool_index: 0,
+        wg_pool_index: active_pool_index,
         rotate_interval_secs: cfg.rotate_secs,
         rotate_pid: None,
         transparent_tor: cfg.mode == EgressMode::Tor,
@@ -769,19 +800,37 @@ pub fn run_rotate_once(verbose: bool) -> Result<(), String> {
         return Err("Rotation is only supported in vpn or multihop mode".to_string());
     }
 
-    let next_idx = (st.wg_pool_index + 1) % st.wg_pool.len();
     let old_conf = st.wg_pool.get(st.wg_pool_index).map(String::as_str);
-    let new_conf = &st.wg_pool[next_idx];
     let wg_iface = st.vpn_iface.as_deref().unwrap_or("wg0");
     let mut cached_pw: Option<String> = None;
 
-    let new_ip = match st.mode {
-        EgressMode::Vpn => rotate_vpn_mode_from_conf(wg_iface, new_conf, &mut cached_pw, verbose)?,
-        EgressMode::Multihop => {
-            rotate_multihop_entry_from_conf(wg_iface, old_conf, new_conf, &mut cached_pw, verbose)?
+    let mut chosen: Option<(usize, String)> = None;
+    let mut last_err = String::new();
+    for offset in 1..st.wg_pool.len() {
+        let cand_idx = (st.wg_pool_index + offset) % st.wg_pool.len();
+        let new_conf = &st.wg_pool[cand_idx];
+        let attempt = match st.mode {
+            EgressMode::Vpn => rotate_vpn_mode_from_conf(wg_iface, new_conf, &mut cached_pw, verbose),
+            EgressMode::Multihop => {
+                rotate_multihop_entry_from_conf(wg_iface, old_conf, new_conf, &mut cached_pw, verbose)
+            }
+            _ => unreachable!(),
+        };
+        match attempt {
+            Ok(ip) => {
+                chosen = Some((cand_idx, ip));
+                break;
+            }
+            Err(e) => {
+                log_verbose(verbose, &format!("rotation candidate {new_conf} failed ({e}); trying next"));
+                last_err = e;
+            }
         }
-        _ => unreachable!(),
-    };
+    }
+
+    let (next_idx, new_ip) =
+        chosen.ok_or_else(|| format!("All rotation candidates failed (last error: {last_err})"))?;
+    let new_conf = &st.wg_pool[next_idx];
 
     st.wg_pool_index = next_idx;
     st.tor_exit_ip = Some(new_ip.clone());

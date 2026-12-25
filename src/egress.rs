@@ -1184,7 +1184,26 @@ pub fn rotate_multihop_entry_from_conf(
         verbose,
         &format!("rotated multihop entry {wg_entry} -> {new_entry_path}; verifying egress IP"),
     );
-    query_public_ipv4()
+    let res = query_public_ipv4();
+    if res.is_err() && endpoint_changed {
+        let _ = run_sudo_quiet(
+            &[
+                "iptables",
+                "-D",
+                "GHOSTMODE_VPN_OUT",
+                "-d",
+                &new_ip,
+                "-p",
+                "udp",
+                "--dport",
+                &new_port,
+                "-j",
+                "ACCEPT",
+            ],
+            pw,
+        );
+    }
+    res
 }
 
 pub fn apply_tor_exit_mode(
