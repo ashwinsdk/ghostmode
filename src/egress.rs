@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -123,6 +122,32 @@ pub fn parse_wg_config(raw: &str) -> Result<WgConfig, String> {
     Ok(cfg)
 }
 
+fn sudo_file_exists(path: &str, pw: &mut Option<String>) -> bool {
+    run_sudo_quiet(&["test", "-f", path], pw)
+        .map(|c| c == 0)
+        .unwrap_or(false)
+}
+
+fn sudo_read_file(path: &str, pw: &mut Option<String>) -> Result<String, String> {
+    if let Ok(content) = fs::read_to_string(path) {
+        return Ok(content);
+    }
+    let mut cmd = Command::new("sudo");
+    if pw.is_none() {
+        cmd.arg("-n");
+    }
+    let out = cmd
+        .args(["cat", path])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to read {path} with sudo: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(format!("Failed to read {path} (sudo cat exited {:?})", out.status.code()))
+    }
+}
+
 pub fn build_vpn_filter_rules(
     iface: &str,
     fwmark: Option<&str>,
@@ -201,6 +226,18 @@ pub fn build_vpn_filter_rules(
     );
     rules.push(
         vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "100.64.0.0/10", "-j", "ACCEPT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "192.168.0.0/16", "-p", "udp", "--dport", "53", "-j", "REJECT"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
+    rules.push(
+        vec!["-A", "GHOSTMODE_VPN_OUT", "-d", "192.168.0.0/16", "-p", "tcp", "--dport", "53", "-j", "REJECT"]
             .into_iter()
             .map(String::from)
             .collect(),
@@ -323,13 +360,12 @@ pub fn apply_vpn_mode(
     verbose: bool,
 ) -> Result<String, String> {
     let conf_path = format!("/etc/wireguard/{wg_iface}.conf");
-    if !Path::new(&conf_path).exists() {
+    if !sudo_file_exists(&conf_path, pw) {
         return Err(format!(
             "WireGuard config not found at {conf_path}; place your .conf there first"
         ));
     }
-    let raw = fs::read_to_string(&conf_path)
-        .map_err(|e| format!("Failed to read {conf_path}: {e}"))?;
+    let raw = sudo_read_file(&conf_path, pw)?;
     let wg_cfg = parse_wg_config(&raw)?;
 
     let _ = run_sudo_quiet(&["wg-quick", "down", wg_iface], pw);
@@ -376,14 +412,13 @@ pub fn apply_multihop_mode(
 ) -> Result<String, String> {
     let entry_path = format!("/etc/wireguard/{wg_entry}.conf");
     let exit_path = format!("/etc/wireguard/{wg_exit}.conf");
-    if !Path::new(&entry_path).exists() || !Path::new(&exit_path).exists() {
+    if !sudo_file_exists(&entry_path, pw) || !sudo_file_exists(&exit_path, pw) {
         return Err(format!(
             "Multihop requires both {entry_path} (entry) and {exit_path} (exit)"
         ));
     }
 
-    let exit_raw =
-        fs::read_to_string(&exit_path).map_err(|e| format!("Failed to read {exit_path}: {e}"))?;
+    let exit_raw = sudo_read_file(&exit_path, pw)?;
     let exit_cfg = parse_wg_config(&exit_raw)?;
     let exit_addr = exit_cfg
         .ipv4_address()
@@ -581,7 +616,7 @@ pub fn apply_tor_exit_mode(
     pw: &mut Option<String>,
     verbose: bool,
 ) -> Result<String, String> {
-    if !Path::new(ovpn_config).exists() {
+    if !sudo_file_exists(ovpn_config, pw) {
         return Err(format!(
             "OpenVPN config not found at {ovpn_config}; place a TCP .ovpn profile there first"
         ));
@@ -631,6 +666,8 @@ pub fn apply_tor_exit_mode(
         return Err("Timed out waiting for OpenVPN tun0 over Tor".into());
     }
 
+    pin_resolvectl_dns("tun0", &["1.1.1.1", "9.9.9.9"], pw);
+
     if let Err(e) = apply_vpn_iptables("tun0", None, Some(&tor_uid), pw) {
         let _ = remove_tor_exit_mode(pw, false);
         return Err(e);
@@ -647,6 +684,7 @@ pub fn apply_tor_exit_mode(
 pub fn remove_tor_exit_mode(pw: &mut Option<String>, verbose: bool) -> Result<(), String> {
     remove_vpn_iptables(pw);
     let _ = remove_tor_iptables(pw, false);
+    revert_resolvectl_dns("tun0", pw);
     if let Ok(pid) = fs::read_to_string(OPENVPN_PID_FILE) {
         let p = pid.trim();
         if !p.is_empty() {
