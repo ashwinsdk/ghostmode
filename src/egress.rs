@@ -499,6 +499,11 @@ pub fn apply_multihop_mode(
     let fwmark = read_wg_fwmark(wg_entry, pw);
 
     let exit_endpoint_v4 = resolve_endpoint_ipv4(&exit_cfg.endpoint)?;
+    let exit_ip = exit_endpoint_v4
+        .split(':')
+        .next()
+        .unwrap_or(&exit_endpoint_v4)
+        .to_string();
 
     let setup_res = (|| -> Result<String, String> {
         run_sudo(&["ip", "netns", "add", MULTIHOP_NETNS], pw)?;
@@ -628,6 +633,20 @@ pub fn apply_multihop_mode(
             pw,
         )?;
         run_sudo(
+            &[
+                "ip",
+                "rule",
+                "add",
+                "to",
+                &format!("{exit_ip}/32"),
+                "lookup",
+                "51820",
+                "priority",
+                "89",
+            ],
+            pw,
+        )?;
+        run_sudo(
             &["ip", "rule", "add", "to", "192.168.0.0/16", "lookup", "main", "priority", "90"],
             pw,
         )?;
@@ -670,7 +689,7 @@ pub fn remove_multihop_mode(
     remove_vpn_iptables(pw);
     let _ = remove_tor_iptables(pw, false);
     revert_resolvectl_dns("veth_host", pw);
-    for prio in ["90", "91", "92", "100"] {
+    for prio in ["89", "90", "91", "92", "100"] {
         let _ = run_sudo_quiet(&["ip", "rule", "del", "priority", prio], pw);
     }
     let _ = run_sudo_quiet(&["ip", "route", "flush", "table", MULTIHOP_TABLE], pw);
